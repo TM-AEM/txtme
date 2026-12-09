@@ -1,0 +1,504 @@
+package com.txtme.app;
+
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.UriPermission;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Process;
+import android.provider.DocumentsContract;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+final class FileStore {
+
+    static final long MAX_EDITABLE_BYTES = 5L * 1024L * 1024L;
+    static final long MAX_CONTENT_SEARCH_BYTES = 2L * 1024L * 1024L;
+    static final int MAX_SEARCH_DEPTH = 3;
+    private static final int SNIPPET_RADIUS = 40;
+    private static final int SNIPPET_QUERY_MAX = 80;
+
+    static final class Content {
+        final String text;
+        final boolean truncated;
+
+        Content(String text, boolean truncated) {
+            this.text = text;
+            this.truncated = truncated;
+        }
+    }
+
+    static final class Doc {
+        final String name;
+        final String mime;
+        final Uri uri;
+        final long lastModified;
+        final long size;
+        final boolean directory;
+        final String snippet;
+        final boolean nameMatch;
+
+        Doc(String name, String mime, Uri uri, long lastModified, long size, boolean directory) {
+            this(name, mime, uri, lastModified, size, directory, null, false);
+        }
+
+        Doc(String name, String mime, Uri uri, long lastModified, long size, boolean directory,
+                String snippet, boolean nameMatch) {
+            this.name = name;
+            this.mime = mime;
+            this.uri = uri;
+            this.lastModified = lastModified;
+            this.size = size;
+            this.directory = directory;
+            this.snippet = snippet;
+            this.nameMatch = nameMatch;
+        }
+    }
+
+    private final Context app;
+
+    FileStore(Context context) {
+        this.app = context.getApplicationContext();
+    }
+
+    private ContentResolver resolver() {
+        return app.getContentResolver();
+    }
+
+    private Uri treeDocumentUri(Uri treeUri) {
+        return DocumentsContract.buildDocumentUriUsingTree(
+                treeUri, DocumentsContract.getTreeDocumentId(treeUri));
+    }
+
+    List<Doc> list(Uri treeUri) {
+        List<Doc> out = new ArrayList<>();
+        for (Doc d : children(treeUri, DocumentsContract.getTreeDocumentId(treeUri))) {
+            if (!d.directory && isTxt(d)) {
+                out.add(d);
+            }
+        }
+        sortNewestFirst(out);
+        return out;
+    }
+
+    static void sortNewestFirst(List<Doc> docs) {
+        Collections.sort(docs, (a, b) -> Long.compare(b.lastModified, a.lastModified));
+    }
+
+    static boolean isTxt(Doc d) {
+        return d.name != null && d.name.toLowerCase(Locale.ROOT).endsWith(".txt");
+    }
+
+    interface Cancellation {
+        boolean isCancelled();
+    }
+
+    List<Doc> search(Uri treeUri, String query) {
+        return search(treeUri, query, null);
+    }
+
+    List<Doc> search(Uri treeUri, String query, Cancellation cancellation) {
+        List<Doc> out = new ArrayList<>();
+        String needle = query == null ? "" : query.trim();
+        if (needle.isEmpty()) {
+            return out;
+        }
+        Set<String> visitedDirs = new HashSet<>();
+        Set<String> seenFiles = new HashSet<>();
+        walk(treeUri, DocumentsContract.getTreeDocumentId(treeUri), needle, out, 0,
+                visitedDirs, seenFiles, cancellation);
+        out = dedupeByUri(out);
+        sortSearchResults(out);
+        return out;
+    }
+
+    private void walk(Uri treeUri, String parentId, String query, List<Doc> out, int depth,
+            Set<String> visitedDirs, Set<String> seenFiles, Cancellation cancellation) {
+        if (!withinSearchDepth(depth) || isCancelled(cancellation) || !visitedDirs.add(parentId)) {
+            return;
+        }
+        for (Doc d : children(treeUri, parentId)) {
+            if (isCancelled(cancellation)) {
+                return;
+            }
+            if (d.directory) {
+                if (d.name != null && !d.name.startsWith(".")) {
+                    walk(treeUri, DocumentsContract.getDocumentId(d.uri), query, out, depth + 1,
+                            visitedDirs, seenFiles, cancellation);
+                }
+            } else if (isTxt(d)) {
+                String key = d.uri == null ? String.valueOf(d.name) : d.uri.toString();
+                if (!seenFiles.add(key)) {
+                    continue;
+                }
+                boolean nameMatch = nameMatches(d.name, query);
+                String snippet = nameMatch ? null : contentSnippet(d, query);
+                if (nameMatch || snippet != null) {
+                    out.add(new Doc(d.name, d.mime, d.uri, d.lastModified, d.size, false,
+                            snippet, nameMatch));
+                }
+            }
+        }
+    }
+
+    private String contentSnippet(Doc d, String query) {
+        if (!isWithinContentSearchLimit(d.size)) {
+            return null;
+        }
+        try {
+            Content content = readLimited(d.uri, MAX_CONTENT_SEARCH_BYTES);
+            if (content.truncated) {
+                return null;
+            }
+            return snippet(content.text, query);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static boolean nameMatches(String name, String query) {
+        if (name == null || query == null) {
+            return false;
+        }
+        String needle = query.trim();
+        if (needle.isEmpty()) {
+            return false;
+        }
+        return indexOfIgnoreCase(name, needle) >= 0;
+    }
+
+    static int indexOfIgnoreCase(String text, String query) {
+        if (text == null || query == null || query.isEmpty()) {
+            return -1;
+        }
+        String lowerText = text.toLowerCase(Locale.ROOT);
+        String lowerQuery = query.toLowerCase(Locale.ROOT);
+        if (lowerText.length() == text.length() && lowerQuery.length() == query.length()) {
+            return lowerText.indexOf(lowerQuery);
+        }
+        int max = text.length() - query.length();
+        for (int i = 0; i <= max; i++) {
+            if (text.regionMatches(true, i, query, 0, query.length())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    static String snippet(String text, String query) {
+        if (text == null || text.isEmpty() || query == null) {
+            return null;
+        }
+        String needle = query.trim();
+        int index = indexOfIgnoreCase(text, needle);
+        if (index < 0) {
+            return null;
+        }
+        int start = Math.max(0, index - SNIPPET_RADIUS);
+        int end = Math.min(text.length(),
+                index + Math.min(needle.length(), SNIPPET_QUERY_MAX) + SNIPPET_RADIUS);
+        if (start > 0 && Character.isLowSurrogate(text.charAt(start))) {
+            start--;
+        }
+        if (end < text.length() && Character.isLowSurrogate(text.charAt(end))) {
+            end++;
+        }
+        String body = text.substring(start, end).replaceAll("\\s+", " ").trim();
+        StringBuilder result = new StringBuilder();
+        if (start > 0) {
+            result.append('\u2026');
+        }
+        result.append(body);
+        if (end < text.length()) {
+            result.append('\u2026');
+        }
+        return result.toString();
+    }
+
+    static List<Doc> dedupeByUri(List<Doc> docs) {
+        Map<String, Doc> unique = new LinkedHashMap<>();
+        for (Doc d : docs) {
+            String key = d.uri != null ? d.uri.toString() : String.valueOf(d.name);
+            Doc existing = unique.get(key);
+            if (existing == null || (!existing.nameMatch && d.nameMatch)) {
+                unique.put(key, d);
+            }
+        }
+        return new ArrayList<>(unique.values());
+    }
+
+    static void sortSearchResults(List<Doc> docs) {
+        Collections.sort(docs, (a, b) -> {
+            if (a.nameMatch != b.nameMatch) {
+                return a.nameMatch ? -1 : 1;
+            }
+            return Long.compare(b.lastModified, a.lastModified);
+        });
+    }
+
+    static boolean withinSearchDepth(int depth) {
+        return depth <= MAX_SEARCH_DEPTH;
+    }
+
+    static boolean isWithinContentSearchLimit(long size) {
+        return size <= MAX_CONTENT_SEARCH_BYTES;
+    }
+
+    static boolean isCancelled(Cancellation cancellation) {
+        return cancellation != null && cancellation.isCancelled();
+    }
+
+    private List<Doc> children(Uri treeUri, String parentDocumentId) {
+        List<Doc> out = new ArrayList<>();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId);
+        String[] projection = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_SIZE
+        };
+        try (Cursor c = resolver().query(childrenUri, projection, null, null, null)) {
+            if (c == null) {
+                return out;
+            }
+            while (c.moveToNext()) {
+                String id = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                long modified = c.isNull(3) ? 0L : c.getLong(3);
+                long size = c.isNull(4) ? 0L : c.getLong(4);
+                boolean directory = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
+                out.add(new Doc(name, mime, docUri, modified, size, directory));
+            }
+        } catch (RuntimeException ignored) {
+            // Provider unavailable or permission revoked: return what we have.
+        }
+        return out;
+    }
+
+    String read(Uri docUri) throws IOException {
+        try (InputStream in = resolver().openInputStream(docUri)) {
+            return readUtf8(in, Long.MAX_VALUE).text;
+        }
+    }
+
+    Content readLimited(Uri docUri, long maxBytes) throws IOException {
+        try (InputStream in = resolver().openInputStream(docUri)) {
+            return readUtf8(in, maxBytes);
+        }
+    }
+
+    static Content readUtf8(InputStream in, long maxBytes) throws IOException {
+        if (in == null) {
+            throw new IOException("No stream");
+        }
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        boolean truncated = false;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            long remaining = maxBytes - total;
+            if (read > remaining) {
+                int allowed = (int) Math.max(0L, remaining);
+                if (allowed > 0) {
+                    bos.write(buffer, 0, allowed);
+                }
+                truncated = true;
+                break;
+            }
+            bos.write(buffer, 0, read);
+            total += read;
+        }
+        byte[] data = bos.toByteArray();
+        int length = data.length;
+        if (truncated) {
+            length = completeUtf8PrefixLength(data, length);
+        }
+        return new Content(new String(data, 0, length, StandardCharsets.UTF_8), truncated);
+    }
+
+    private static int completeUtf8PrefixLength(byte[] data, int length) {
+        int index = length - 1;
+        while (index >= 0 && (data[index] & 0xC0) == 0x80) {
+            index--;
+        }
+        if (index < 0) {
+            return length;
+        }
+        int lead = data[index] & 0xFF;
+        int expected;
+        if ((lead & 0x80) == 0) {
+            expected = 1;
+        } else if ((lead & 0xE0) == 0xC0) {
+            expected = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            expected = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            expected = 4;
+        } else {
+            return length;
+        }
+        return length - index < expected ? index : length;
+    }
+
+    long sizeOf(Uri docUri) {
+        try (Cursor cursor = resolver().query(docUri,
+                new String[]{DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                return cursor.getLong(0);
+            }
+        } catch (Exception ignored) {
+            // Size unknown; the caller falls back to a limited read.
+        }
+        return -1L;
+    }
+
+    static byte[] encodeUtf8(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    void write(Uri docUri, String text) throws IOException {
+        OutputStream out;
+        try {
+            out = resolver().openOutputStream(docUri, "wt");
+        } catch (Exception e) {
+            out = resolver().openOutputStream(docUri, "w");
+        }
+        if (out == null) {
+            throw new IOException("No stream for " + docUri);
+        }
+        try (OutputStream stream = out) {
+            stream.write(encodeUtf8(text));
+            stream.flush();
+        }
+    }
+
+    Uri create(Uri treeUri, String displayName) throws IOException {
+        List<String> existing = new ArrayList<>();
+        for (Doc d : children(treeUri, DocumentsContract.getTreeDocumentId(treeUri))) {
+            if (d.name != null) {
+                existing.add(d.name);
+            }
+        }
+        String name = uniqueName(displayName, existing);
+        Uri created = DocumentsContract.createDocument(resolver(), treeDocumentUri(treeUri), "text/plain", name);
+        if (created == null) {
+            throw new IOException("createDocument returned null");
+        }
+        return created;
+    }
+
+    void rename(Uri docUri, String displayName) throws IOException {
+        requireRenamed(DocumentsContract.renameDocument(
+                resolver(), docUri, normalizeName(displayName)));
+    }
+
+    static Uri requireRenamed(Uri renamed) throws IOException {
+        if (renamed == null) {
+            throw new IOException("renameDocument returned null");
+        }
+        return renamed;
+    }
+
+    void delete(Uri docUri) throws IOException {
+        if (!DocumentsContract.deleteDocument(resolver(), docUri)) {
+            throw new IOException("deleteDocument failed");
+        }
+    }
+
+    private static String normalizeName(String displayName) {
+        String name = displayName == null ? "" : displayName.trim();
+        if (!name.toLowerCase(Locale.ROOT).endsWith(".txt")) {
+            name = name + ".txt";
+        }
+        return name;
+    }
+
+    static String uniqueName(String displayName, Iterable<String> existingNames) {
+        String name = normalizeName(displayName);
+        Set<String> existing = new HashSet<>();
+        if (existingNames != null) {
+            for (String candidate : existingNames) {
+                if (candidate != null) {
+                    existing.add(candidate.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        if (!existing.contains(name.toLowerCase(Locale.ROOT))) {
+            return name;
+        }
+        String base = name.substring(0, name.length() - 4);
+        int index = 1;
+        while (existing.contains((base + " (" + index + ").txt").toLowerCase(Locale.ROOT))) {
+            index++;
+        }
+        return base + " (" + index + ").txt";
+    }
+
+    boolean canWrite(Uri uri) {
+        for (UriPermission permission : resolver().getPersistedUriPermissions()) {
+            if (permission.isWritePermission() && isUnder(uri, permission.getUri())) {
+                return true;
+            }
+        }
+        return app.checkUriPermission(uri, Process.myPid(), Process.myUid(),
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private static boolean isUnder(Uri uri, Uri tree) {
+        String u = uri.toString();
+        String t = tree.toString();
+        return u.equals(t) || u.startsWith(t.endsWith("/") ? t : t + "/");
+    }
+
+    void takePersistable(Uri treeUri, int grantedFlags) {
+        int flags = grantedFlags & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if (flags == 0) {
+            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        }
+        try {
+            resolver().takePersistableUriPermission(treeUri, flags);
+        } catch (SecurityException ignored) {
+            // Provider may only grant read access; reading still works.
+        }
+    }
+
+    boolean isTreeAccessible(Uri treeUri) {
+        if (treeUri == null) {
+            return false;
+        }
+        try (Cursor cursor = resolver().query(treeDocumentUri(treeUri),
+                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
+            return cursor != null && cursor.moveToFirst();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static String formatSize(long bytes) {
+        if (bytes < 1024L) {
+            return bytes + " B";
+        }
+        if (bytes < 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+}

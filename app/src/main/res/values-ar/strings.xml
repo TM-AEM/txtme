@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">txtme</string>
+
+    <string name="pick_folder">اختيار مجلد</string>
+    <string name="no_folder">اختر مجلدًا لحفظ ملاحظاتك</string>
+    <string name="folder_unavailable">فُقد الوصول إلى المجلد. اختر المجلد مرة أخرى.</string>
+    <string name="no_files">لا توجد ملفات بعد</string>
+    <string name="no_results">لا نتائج</string>
+    <string name="folder">مجلد</string>
+    <string name="file">ملف</string>
+    <string name="untitled">بلا عنوان</string>
+
+    <string name="new_file">ملف جديد</string>
+    <string name="file_name_hint">اسم الملف</string>
+    <string name="create">إنشاء</string>
+    <string name="cancel">إلغاء</string>
+    <string name="rename">إعادة تسمية</string>
+    <string name="delete">حذف</string>
+    <string name="delete_confirm">حذف \"%1$s\"؟</string>
+    <string name="name_required">أدخل اسمًا</string>
+
+    <string name="settings">الإعدادات</string>
+    <string name="search">بحث</string>
+    <string name="search_hint">ابحث في الاسم أو المحتوى</string>
+    <string name="clear_search">مسح البحث</string>
+    <string name="more">المزيد</string>
+    <string name="back">رجوع</string>
+
+    <string name="theme">المظهر</string>
+    <string name="theme_system">النظام</string>
+    <string name="theme_light">فاتح</string>
+    <string name="theme_dark">داكن</string>
+    <string name="monospace">خط ثابت العرض</string>
+    <string name="font_size">حجم الخط</string>
+    <string name="font_size_value">%1$d sp</string>
+
+    <string name="share">مشاركة</string>
+    <string name="share_failed">تعذّرت المشاركة</string>
+    <string name="read_only">قراءة فقط</string>
+    <string name="loading">جارٍ التحميل…</string>
+    <string name="saving">جارٍ الحفظ…</string>
+    <string name="saved">تم الحفظ</string>
+    <string name="save_failed">تعذّر الحفظ</string>
+    <string name="large_file_read_only">حجم الملف أكبر من 5 ميغابايت. فُتح للقراءة فقط.</string>
+    <string name="large_file_preview">حجم الملف أكبر من 5 ميغابايت. يُعرض أول 5 ميغابايت (قراءة فقط).</string>
+    <string name="open_failed">تعذّر فتح الملف</string>
+    <string name="create_failed">تعذّر إنشاء الملف</string>
+    <string name="nothing_to_save">لا يوجد نص للحفظ</string>
+    <string name="rename_failed">تعذّرت إعادة التسمية</string>
+    <string name="delete_failed">تعذّر الحذف</string>
+    <string name="done">تم</string>
+</resources>
