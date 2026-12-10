@@ -1,4 +1,4 @@
-# txtme — Release Preparation (TXTME-PHASE-21)
+# txtme — Release Preparation (TXTME-PHASE-22R)
 
 > **Status: NOT READY FOR GOOGLE PLAY SUBMISSION.**
 >
@@ -50,10 +50,17 @@
 > round-trip and Arabic query input were not proven through ADB automation;
 > TalkBack, physical device/API 21, and signing remain BLOCKED.**
 >
+> **Phase 22R verdict: PARTIAL — runtime execution (emulator/physical device/ADB/TalkBack/API 21)
+> is BLOCKED in this AI Studio Build environment (`/app/applet`). Source and JVM
+> verification completed: fixed paginated-editor empty-page Next navigation via
+> `EditorActivity.PageBuffer`, added 5 deterministic JVM tests (81/81 passing),
+> lint 0 errors / 15 warnings, and completed source-level accessibility and API 21
+> audits. Personal-use readiness remains NOT YET VERIFIED.**
+>
 > The Release APK and AAB are **unsigned**. Device verification is **PARTIAL —
-> emulator API 30 only**. Store assets, privacy-policy publication, and Play
-> declarations require owner action. This document is a preparation record, not a
-> submission approval.
+> historical emulator API 30 only (Phase 19–21); Phase 22R runtime checks BLOCKED**.
+> Store assets, privacy-policy publication, and Play declarations require owner
+> action. This document is a preparation record, not a submission approval.
 
 ## 1. Verified project facts
 
@@ -1222,3 +1229,70 @@ The prior blockers remain:
 - **Physical device/API 21:** not available in this environment.
 - **Accessibility:** TalkBack not installed; no formal accessibility audit.
 - **Store materials/privacy policy/Data Safety:** owner action required.
+
+---
+
+## 22. Phase 22R verification, defect fix, and readiness assessment (2026-12-10)
+
+**Status: PARTIAL.** Runtime execution is **BLOCKED** in this AI Studio Build
+container (`/app/applet`) because no ADB, emulator (`txtme-api30` or API 21), or
+physical Android device is available. Historical Phase 21 evidence is preserved
+above.
+
+### Baseline and project isolation
+
+- **Project identity:** `txtme` (`com.txtme.app`). No unrelated project
+  (`OpenHandBot`, `Zulti Predictor`, or scraping/lottery files) exists or was
+  touched.
+- **Repository/workspace state:** AI Studio Build workspace `/app/applet`
+  (imported from `TM-AEM/txtme` without `.git`). `app/build.gradle` preserves the
+  `debugConfig` signing configuration pointing to `${rootDir}/debug.keystore`
+  applied during initial import migration.
+- **Baseline build/tests:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint`
+  exited `0` with 76/76 JVM tests passing and lint 0 errors / 15 warnings.
+
+### Verification matrix
+
+| Area | Runtime status | Source / JVM status | Evidence & findings |
+| --- | --- | --- | --- |
+| A. Clipboard and text editing | **BLOCKED** (no emulator/ADB) | **PASS with fix** | Normal `EditText` delegates copy/cut/paste to system `TextView`; `makeReadOnly()` sets `setFocusable(false)` without `setTextIsSelectable(true)`, preventing copy in read-only files (consistent with Phase 21). Found and fixed a paginated-editor bug in `EditorActivity.movePage(1)` when cutting/clearing an entire page. |
+| B. Arabic search | **BLOCKED** (no emulator/ADB) | **PASS** | Inspected `FileStore.nameMatches`, `indexOfIgnoreCase`, `snippet`, `isWithinContentSearchLimit`: Arabic strings preserve length under `Locale.ROOT`, snippets preserve surrogate pairs, and paginated-size documents (`>256 KB`, `<=2 MB`) remain content-searchable. Added 2 JVM tests in `SearchTest` (25/25 passing). |
+| C. Lifecycle and SAF | **BLOCKED** (no emulator/ADB) | **PASS (source audit)** | Inspected `EditorActivity.saveSyncOnPause()` (`onPause`/`onDestroy`), `MainActivity.refresh()` (`isTreeAccessible` clearing `treeUri` and showing `folder_unavailable` + `btnPickFolder`), and error state preservation. Process-death durability before `onPause` and live SAF grant revocation remain runtime-unverified. |
+| D. Accessibility | **BLOCKED** (no TalkBack/device) | **PARTIAL (8 gaps)** | Localized `contentDescription` present on `btnSearch`, `btnAdd`, `btnMore`, `btnBack`, `btnPagePrev`, `btnPageNext`; high-contrast palette in `values/colors.xml`. Gaps: `editor` lacks `hint`/`labelFor` (lint `LabelFor`); `btnFontDown`/`btnFontUp` use hardcoded `"A−"`/`"A+"` without `contentDescription` and `40dp` width; `btnMonospace`/`btnShare` are `44dp` and monospace toggle state is alpha-only; `btnPagePrev`/`btnPageNext` are `40dp` tall; `btnClearSearch` is `40dp`×`40dp`; Settings `−`/`+` lack `contentDescription`; rename dialog `EditText` lacks hint/description. |
+| E. API 21 compatibility | **BLOCKED** (no API 21 AVD/device) | **PASS** | `minSdk 21`. SAF tree APIs (`ACTION_OPEN_DOCUMENT_TREE`, `DocumentsContract.*`), `StandardCharsets`, `Objects.equals`, `Theme.Material`, `VectorDrawable`, and `autoMirrored` are all API ≤21. API 33 `OnBackInvokedCallback` is guarded by `Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU` with `Object` field; `forceDarkAllowed` is isolated in `values-v29/`; `<adaptive-icon>` is isolated in `mipmap-anydpi-v26/` with `<vector>` fallback in `mipmap-anydpi/`. |
+| F. Physical device | **BLOCKED** (no physical device) | — | No physical Android device attached in this environment. |
+
+### Defect reproduced and fixed
+
+- **Defect:** In `EditorActivity.movePage(int direction)`, cutting or clearing
+  all text on the current page in paginated mode (`current` becomes `""`, so
+  `flushPage()` leaves `pageEnd == pageStart`) and tapping Next (`direction = 1`)
+  pushed `pageStart` onto `pageHistory` and then hit `nextStart == pageStart`
+  and returned early without loading the remaining text at `pageStart`, leaving
+  the editor blank and displaying an invalid page indicator (e.g. `Page 2 of 1`).
+- **Fix:** Extracted `EditorActivity.PageBuffer` inside `EditorActivity.java`
+  and updated `move(current, direction)` to reload the slice at `pageStart`
+  when `direction > 0 && pageEnd == pageStart && pageStart < fullText.length()`
+  without corrupting `history`.
+- **Regression tests added:** 3 tests in `EditorActivityTest`
+  (`cuttingEntireFirstPageAdvancesToRemainingContent`,
+  `cuttingEntireMiddlePageKeepsHistoryConsistent`,
+  `pastingLargeTextOnPageMergesAndPreservesSubsequentPages`) and 2 tests in
+  `SearchTest` (`arabicSearchMatchesLargePaginatedSizedContent`,
+  `arabicFilenameMatchTrimsQuery`).
+
+### Post-fix build, test, and lint evidence
+
+- **Command:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint`
+- **Exit code:** `0` (`BUILD SUCCESSFUL`)
+- **JVM tests:** **81 passed, 0 skipped, 0 failures, 0 errors** (`DebouncerTest` 6, `EditorActivityTest` 8, `FileStoreEdgeTest` 10, `FileStoreTest` 21, `FontAndSharingTest` 4, `IntegrationTest` 5, `SearchPerformanceTest` 2, `SearchTest` 25)
+- **Lint:** **0 errors, 15 warnings**
+- **Artifacts:** `app/build/outputs/apk/debug/output-metadata.json` (`app-debug.apk`, signed with `debugConfig`), `app/build/outputs/apk/release/output-metadata.json` (`app-release-unsigned.apk`, **unsigned**), and `app-release.aab` (**unsigned**). Exact post-fix byte sizes and SHA-256 hashes were not measured because shell hashing/stat utilities are outside allowed commands in this container.
+- **Installation/device testing:** Not installed or executed on an emulator or physical device in Phase 22R.
+
+### Remaining blockers and personal-use readiness
+
+- **Personal-use readiness verdict:** **NOT YET VERIFIED** — runtime clipboard round-trip, Arabic IME search input, process-death durability, live SAF permission revocation, TalkBack audit, API 21 runtime verification, and physical-device verification remain **BLOCKED**.
+- **Release blockers:** unsigned release APK/AAB, incomplete device/API 21/accessibility verification, and owner-provided privacy policy / Play store assets.
+- **Recommended next task:** Run the remaining runtime verification matrix (clipboard cut/copy/paste round-trip, Arabic IME search, live SAF permission revocation, process-death check, TalkBack traversal, and API 21 check) on a real ADB-connected emulator/physical device, then record exact artifact sizes/hashes and address owner release signing.
+

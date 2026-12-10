@@ -215,4 +215,23 @@ public class SearchTest {
         assertFalse(FileStore.isCancelled(() -> false));
         assertTrue(FileStore.isCancelled(() -> true));
     }
+
+    @Test
+    public void arabicSearchMatchesLargePaginatedSizedContent() {
+        String filler = "نص عربي طويل ".repeat(25_000);
+        String doc = filler + "كلمة_مفتاحية_عربية 🚀" + " نهاية";
+        assertTrue(doc.length() > EditorActivity.LARGE_PAGE_THRESHOLD_CHARS);
+        assertTrue(FileStore.isWithinContentSearchLimit(FileStore.encodeUtf8(doc).length));
+
+        String snippet = FileStore.snippet(doc, "  كلمة_مفتاحية_عربية  ");
+        assertNotNull(snippet);
+        assertTrue(snippet.contains("كلمة_مفتاحية_عربية"));
+        assertTrue(snippet.contains("🚀"));
+    }
+
+    @Test
+    public void arabicFilenameMatchTrimsQuery() {
+        assertTrue(FileStore.nameMatches("مذكرة_سفر_2026.txt", "  سفر  "));
+        assertFalse(FileStore.nameMatches("مذكرة_سفر_2026.txt", "   "));
+    }
 }

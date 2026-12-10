@@ -55,4 +55,51 @@ public class EditorActivityTest {
         assertEquals(3, EditorActivity.pageEndFor("abc", 0));
         assertEquals(3, EditorActivity.pageEndFor("abc", 3));
     }
+
+    @Test
+    public void cuttingEntireFirstPageAdvancesToRemainingContent() {
+        String page1 = "a".repeat(EditorActivity.LARGE_PAGE_CHARS);
+        String page2 = "b".repeat(EditorActivity.LARGE_PAGE_CHARS);
+        EditorActivity.PageBuffer buffer = new EditorActivity.PageBuffer();
+        buffer.open(page1 + page2);
+
+        assertTrue(buffer.move("", 1));
+        assertEquals(page2, buffer.currentSlice());
+        assertEquals(page2, buffer.fullText);
+        assertEquals(0, buffer.history.size());
+        assertEquals(0, buffer.pageStart);
+    }
+
+    @Test
+    public void cuttingEntireMiddlePageKeepsHistoryConsistent() {
+        String page1 = "a".repeat(EditorActivity.LARGE_PAGE_CHARS);
+        String page2 = "b".repeat(EditorActivity.LARGE_PAGE_CHARS);
+        String page3 = "c".repeat(EditorActivity.LARGE_PAGE_CHARS);
+        EditorActivity.PageBuffer buffer = new EditorActivity.PageBuffer();
+        buffer.open(page1 + page2 + page3);
+
+        assertTrue(buffer.move(page1, 1));
+        assertEquals(page2, buffer.currentSlice());
+        assertTrue(buffer.move("", 1));
+        assertEquals(page3, buffer.currentSlice());
+        assertEquals(page1 + page3, buffer.fullText);
+        assertEquals(1, buffer.history.size());
+
+        assertTrue(buffer.move(page3, -1));
+        assertEquals(page1, buffer.currentSlice());
+        assertEquals(0, buffer.history.size());
+    }
+
+    @Test
+    public void pastingLargeTextOnPageMergesAndPreservesSubsequentPages() {
+        String page1 = "a".repeat(EditorActivity.LARGE_PAGE_CHARS);
+        String page2 = "b".repeat(EditorActivity.LARGE_PAGE_CHARS);
+        String pasted = "عربي🚀".repeat(4000);
+        EditorActivity.PageBuffer buffer = new EditorActivity.PageBuffer();
+        buffer.open(page1 + page2);
+
+        assertTrue(buffer.move(page1 + pasted, 1));
+        assertEquals(page2, buffer.currentSlice());
+        assertEquals(page1 + pasted + page2, buffer.fullText);
+    }
 }

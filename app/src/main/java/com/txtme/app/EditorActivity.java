@@ -55,10 +55,7 @@ public class EditorActivity extends Activity {
     private boolean saveFailedInBackground;
     private boolean syncSaveFailureNotified;
     private boolean paged;
-    private String fullText = "";
-    private int pageStart;
-    private int pageEnd;
-    private final ArrayDeque<Integer> pageHistory = new ArrayDeque<>();
+    private final PageBuffer pageBuffer = new PageBuffer();
     private int editRevision;
     private String lastSavedText = "";
     private Handler handler;
@@ -196,11 +193,9 @@ public class EditorActivity extends Activity {
                 loading = true;
                 paged = needsPaging;
                 if (paged) {
-                    fullText = loaded.text;
-                    pageStart = 0;
-                    pageEnd = pageEndFor(fullText, pageStart);
+                    pageBuffer.open(loaded.text);
                     lastSavedText = "";
-                    editor.setText(fullText.substring(pageStart, pageEnd));
+                    editor.setText(pageBuffer.currentSlice());
                 } else {
                     lastSavedText = loaded.text;
                     editor.setText(loaded.text);
@@ -279,24 +274,13 @@ public class EditorActivity extends Activity {
         if (!paged || loading) {
             return;
         }
-        flushPage();
-        int nextStart;
-        if (direction < 0) {
-            nextStart = pageHistory.isEmpty() ? 0 : pageHistory.pop();
-        } else {
-            nextStart = pageEnd;
-            if (nextStart < fullText.length()) {
-                pageHistory.push(pageStart);
-            }
-        }
-        if (nextStart == pageStart || nextStart < 0 || nextStart >= fullText.length()) {
+        boolean moved = pageBuffer.move(editor.getText().toString(), direction);
+        if (!moved) {
             updatePageBar();
             return;
         }
-        pageStart = nextStart;
-        pageEnd = pageEndFor(fullText, pageStart);
         loading = true;
-        editor.setText(fullText.substring(pageStart, pageEnd));
+        editor.setText(pageBuffer.currentSlice());
         editor.setSelection(0);
         loading = false;
         updatePageBar();
@@ -306,15 +290,7 @@ public class EditorActivity extends Activity {
         if (!paged || loading) {
             return;
         }
-        int start = Math.min(pageStart, fullText.length());
-        int end = Math.min(pageEnd, fullText.length());
-        String current = editor.getText().toString();
-        if (current.equals(fullText.substring(start, end))) {
-            return;
-        }
-        fullText = fullText.substring(0, start) + current + fullText.substring(end);
-        pageStart = start;
-        pageEnd = start + current.length();
+        pageBuffer.flush(editor.getText().toString());
     }
 
     private void updatePageBar() {
@@ -325,11 +301,11 @@ public class EditorActivity extends Activity {
             pageBar.setVisibility(View.GONE);
             return;
         }
-        int total = pageCount(fullText);
-        int current = Math.min(total, pageHistory.size() + 1);
+        int total = pageCount(pageBuffer.fullText);
+        int current = Math.min(total, pageBuffer.history.size() + 1);
         pageLabel.setText(getString(R.string.page_status, current, total));
-        btnPagePrev.setEnabled(pageStart > 0);
-        btnPageNext.setEnabled(pageEnd < fullText.length());
+        btnPagePrev.setEnabled(pageBuffer.pageStart > 0);
+        btnPageNext.setEnabled(pageBuffer.pageEnd < pageBuffer.fullText.length());
         pageBar.setVisibility(View.VISIBLE);
     }
 
@@ -351,7 +327,7 @@ public class EditorActivity extends Activity {
                 showSaved();
                 return;
             }
-            text = fullText;
+            text = pageBuffer.fullText;
         } else {
             text = editor.getText().toString();
             if (text.equals(lastSavedText)) {
@@ -428,7 +404,7 @@ public class EditorActivity extends Activity {
         if (!dirty) {
             return;
         }
-        final String text = paged ? fullText : editor.getText().toString();
+        final String text = paged ? pageBuffer.fullText : editor.getText().toString();
         if (!paged && text.equals(lastSavedText)) {
             dirty = false;
             return;
@@ -503,7 +479,7 @@ public class EditorActivity extends Activity {
         if (paged) {
             flushPage();
         }
-        String text = paged ? fullText : editor.getText().toString();
+        String text = paged ? pageBuffer.fullText : editor.getText().toString();
         // Binder transactions are ~1 MB; large files are shared by URI only.
         if (canShareTextInline(text.length())) {
             intent.putExtra(Intent.EXTRA_TEXT, text);
@@ -634,6 +610,61 @@ public class EditorActivity extends Activity {
 
         long delayMillis() {
             return delayMillis;
+        }
+    }
+
+    static final class PageBuffer {
+        String fullText = "";
+        int pageStart;
+        int pageEnd;
+        final ArrayDeque<Integer> history = new ArrayDeque<>();
+
+        void open(String text) {
+            fullText = text == null ? "" : text;
+            pageStart = 0;
+            pageEnd = pageEndFor(fullText, 0);
+            history.clear();
+        }
+
+        String currentSlice() {
+            int start = Math.min(pageStart, fullText.length());
+            int end = Math.min(pageEnd, fullText.length());
+            return fullText.substring(start, end);
+        }
+
+        void flush(String current) {
+            int start = Math.min(pageStart, fullText.length());
+            int end = Math.min(pageEnd, fullText.length());
+            String page = current == null ? "" : current;
+            if (page.equals(fullText.substring(start, end))) {
+                return;
+            }
+            fullText = fullText.substring(0, start) + page + fullText.substring(end);
+            pageStart = start;
+            pageEnd = start + page.length();
+        }
+
+        boolean move(String current, int direction) {
+            flush(current);
+            if (direction > 0 && pageEnd == pageStart && pageStart < fullText.length()) {
+                pageEnd = pageEndFor(fullText, pageStart);
+                return true;
+            }
+            int nextStart;
+            if (direction < 0) {
+                nextStart = history.isEmpty() ? 0 : history.pop();
+            } else {
+                nextStart = pageEnd;
+                if (nextStart < fullText.length()) {
+                    history.push(pageStart);
+                }
+            }
+            if (nextStart == pageStart || nextStart < 0 || nextStart >= fullText.length()) {
+                return false;
+            }
+            pageStart = nextStart;
+            pageEnd = pageEndFor(fullText, pageStart);
+            return true;
         }
     }
 }
