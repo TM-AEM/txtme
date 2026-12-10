@@ -44,6 +44,9 @@
     <string name="save_failed">تعذّر الحفظ</string>
     <string name="large_file_read_only">حجم الملف أكبر من 5 ميغابايت. فُتح للقراءة فقط.</string>
     <string name="large_file_preview">حجم الملف أكبر من 5 ميغابايت. يُعرض أول 5 ميغابايت (قراءة فقط).</string>
+    <string name="page_prev">الصفحة السابقة</string>
+    <string name="page_next">الصفحة التالية</string>
+    <string name="page_status">صفحة %1$d من %2$d</string>
     <string name="open_failed">تعذّر فتح الملف</string>
     <string name="create_failed">تعذّر إنشاء الملف</string>
     <string name="nothing_to_save">لا يوجد نص للحفظ</string>

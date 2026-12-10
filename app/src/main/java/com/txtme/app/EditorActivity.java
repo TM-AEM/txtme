@@ -19,6 +19,7 @@ import android.widget.ImageButton;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayDeque;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -29,6 +30,9 @@ public class EditorActivity extends Activity {
     static final String SHARE_MIME_TYPE = "text/plain";
     static final int MAX_SHARE_TEXT_CHARS = 100_000;
     static final long AUTOSAVE_DELAY_MS = 2000L;
+    static final int LARGE_PAGE_CHARS = 16 * 1024;
+    static final int LARGE_PAGE_THRESHOLD_CHARS = 256 * 1024;
+    static final int LONG_LINE_THRESHOLD_CHARS = 16 * 1024;
     private static final long SAVED_HIDE_DELAY_MS = 1500L;
 
     private FileStore store;
@@ -37,6 +41,10 @@ public class EditorActivity extends Activity {
     private TextView title;
     private TextView status;
     private ImageButton btnMonospace;
+    private View pageBar;
+    private TextView pageLabel;
+    private TextView btnPagePrev;
+    private TextView btnPageNext;
 
     private Uri uri;
     private boolean readOnly;
@@ -46,6 +54,12 @@ public class EditorActivity extends Activity {
     private boolean savedInBackground;
     private boolean saveFailedInBackground;
     private boolean syncSaveFailureNotified;
+    private boolean paged;
+    private String fullText = "";
+    private int pageStart;
+    private int pageEnd;
+    private final ArrayDeque<Integer> pageHistory = new ArrayDeque<>();
+    private int editRevision;
     private String lastSavedText = "";
     private Handler handler;
     private Runnable hideStatusRunnable;
@@ -67,6 +81,10 @@ public class EditorActivity extends Activity {
         title = findViewById(R.id.title);
         status = findViewById(R.id.status);
         btnMonospace = findViewById(R.id.btnMonospace);
+        pageBar = findViewById(R.id.pageBar);
+        pageLabel = findViewById(R.id.pageLabel);
+        btnPagePrev = findViewById(R.id.btnPagePrev);
+        btnPageNext = findViewById(R.id.btnPageNext);
 
         uri = getIntent().getData();
         readOnly = getIntent().getBooleanExtra(EXTRA_READ_ONLY, false) || uri == null;
@@ -100,6 +118,8 @@ public class EditorActivity extends Activity {
         findViewById(R.id.btnFontUp).setOnClickListener(v -> changeFont(1));
         findViewById(R.id.btnFontDown).setOnClickListener(v -> changeFont(-1));
         btnMonospace.setOnClickListener(v -> toggleMonospace());
+        btnPagePrev.setOnClickListener(v -> movePage(-1));
+        btnPageNext.setOnClickListener(v -> movePage(1));
 
         title.setText(displayName(uri));
         applyEditorStyle();
@@ -140,6 +160,7 @@ public class EditorActivity extends Activity {
                     return;
                 }
                 dirty = true;
+                editRevision++;
                 debouncer.schedule();
             }
         });
@@ -161,6 +182,8 @@ public class EditorActivity extends Activity {
             final boolean success = ok;
             final FileStore.Content loaded = content;
             final boolean oversized = success && exceedsEditableLimit(size, loaded.truncated);
+            final boolean needsPaging = success
+                    && usesPagedEditor(loaded.text.length(), longestLineLength(loaded.text));
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) {
                     return;
@@ -171,12 +194,22 @@ public class EditorActivity extends Activity {
                     return;
                 }
                 loading = true;
-                lastSavedText = loaded.text;
-                editor.setText(loaded.text);
+                paged = needsPaging;
+                if (paged) {
+                    fullText = loaded.text;
+                    pageStart = 0;
+                    pageEnd = pageEndFor(fullText, pageStart);
+                    lastSavedText = "";
+                    editor.setText(fullText.substring(pageStart, pageEnd));
+                } else {
+                    lastSavedText = loaded.text;
+                    editor.setText(loaded.text);
+                }
                 editor.setSelection(editor.getText().length());
                 loading = false;
                 editor.setEnabled(true);
                 hideStatus();
+                updatePageBar();
                 if (oversized) {
                     readOnly = true;
                     makeReadOnly();
@@ -194,6 +227,112 @@ public class EditorActivity extends Activity {
         return truncated || size > FileStore.MAX_EDITABLE_BYTES;
     }
 
+    static boolean usesPagedEditor(int textLength, int longestLineLength) {
+        return textLength > LARGE_PAGE_THRESHOLD_CHARS
+                || longestLineLength > LONG_LINE_THRESHOLD_CHARS;
+    }
+
+    static int longestLineLength(String text) {
+        if (text == null) {
+            return 0;
+        }
+        int longest = 0;
+        int lineStart = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') {
+                longest = Math.max(longest, i - lineStart);
+                lineStart = i + 1;
+            }
+        }
+        return Math.max(longest, text.length() - lineStart);
+    }
+
+    static int pageEndFor(String text, int start) {
+        if (text == null || start >= text.length()) {
+            return text == null ? 0 : text.length();
+        }
+        int end = Math.min(text.length(), start + LARGE_PAGE_CHARS);
+        if (end < text.length() && Character.isLowSurrogate(text.charAt(end))) {
+            end++;
+        }
+        return end;
+    }
+
+    static int pageCount(String text) {
+        if (text == null || text.isEmpty()) {
+            return 1;
+        }
+        int count = 0;
+        int start = 0;
+        do {
+            int end = pageEndFor(text, start);
+            count++;
+            if (end <= start) {
+                break;
+            }
+            start = end;
+        } while (start < text.length());
+        return Math.max(1, count);
+    }
+
+    private void movePage(int direction) {
+        if (!paged || loading) {
+            return;
+        }
+        flushPage();
+        int nextStart;
+        if (direction < 0) {
+            nextStart = pageHistory.isEmpty() ? 0 : pageHistory.pop();
+        } else {
+            nextStart = pageEnd;
+            if (nextStart < fullText.length()) {
+                pageHistory.push(pageStart);
+            }
+        }
+        if (nextStart == pageStart || nextStart < 0 || nextStart >= fullText.length()) {
+            updatePageBar();
+            return;
+        }
+        pageStart = nextStart;
+        pageEnd = pageEndFor(fullText, pageStart);
+        loading = true;
+        editor.setText(fullText.substring(pageStart, pageEnd));
+        editor.setSelection(0);
+        loading = false;
+        updatePageBar();
+    }
+
+    private void flushPage() {
+        if (!paged || loading) {
+            return;
+        }
+        int start = Math.min(pageStart, fullText.length());
+        int end = Math.min(pageEnd, fullText.length());
+        String current = editor.getText().toString();
+        if (current.equals(fullText.substring(start, end))) {
+            return;
+        }
+        fullText = fullText.substring(0, start) + current + fullText.substring(end);
+        pageStart = start;
+        pageEnd = start + current.length();
+    }
+
+    private void updatePageBar() {
+        if (pageBar == null) {
+            return;
+        }
+        if (!paged) {
+            pageBar.setVisibility(View.GONE);
+            return;
+        }
+        int total = pageCount(fullText);
+        int current = Math.min(total, pageHistory.size() + 1);
+        pageLabel.setText(getString(R.string.page_status, current, total));
+        btnPagePrev.setEnabled(pageStart > 0);
+        btnPageNext.setEnabled(pageEnd < fullText.length());
+        pageBar.setVisibility(View.VISIBLE);
+    }
+
     private void makeReadOnly() {
         editor.setKeyListener(null);
         editor.setFocusable(false);
@@ -205,12 +344,23 @@ public class EditorActivity extends Activity {
         if (readOnly || uri == null || writeExecutor == null || writeExecutor.isShutdown()) {
             return;
         }
-        final String text = editor.getText().toString();
-        if (text.equals(lastSavedText)) {
-            dirty = false;
-            showSaved();
-            return;
+        final String text;
+        if (paged) {
+            flushPage();
+            if (!dirty) {
+                showSaved();
+                return;
+            }
+            text = fullText;
+        } else {
+            text = editor.getText().toString();
+            if (text.equals(lastSavedText)) {
+                dirty = false;
+                showSaved();
+                return;
+            }
         }
+        final int revision = editRevision;
         final int generation = ++writeGeneration;
         showSaving();
         try {
@@ -236,13 +386,22 @@ public class EditorActivity extends Activity {
                         return;
                     }
                     if (saved) {
-                        lastSavedText = text;
                         syncSaveFailureNotified = false;
-                        if (text.equals(editor.getText().toString())) {
-                            dirty = false;
-                            showSaved();
+                        if (paged) {
+                            if (revision == editRevision) {
+                                dirty = false;
+                                showSaved();
+                            } else {
+                                debouncer.schedule();
+                            }
                         } else {
-                            debouncer.schedule();
+                            lastSavedText = text;
+                            if (text.equals(editor.getText().toString())) {
+                                dirty = false;
+                                showSaved();
+                            } else {
+                                debouncer.schedule();
+                            }
                         }
                     } else {
                         dirty = true;
@@ -260,11 +419,17 @@ public class EditorActivity extends Activity {
         if (debouncer != null) {
             debouncer.cancel();
         }
-        if (readOnly || uri == null || !dirty) {
+        if (readOnly || uri == null) {
             return;
         }
-        final String text = editor.getText().toString();
-        if (text.equals(lastSavedText)) {
+        if (paged) {
+            flushPage();
+        }
+        if (!dirty) {
+            return;
+        }
+        final String text = paged ? fullText : editor.getText().toString();
+        if (!paged && text.equals(lastSavedText)) {
             dirty = false;
             return;
         }
@@ -272,7 +437,9 @@ public class EditorActivity extends Activity {
         synchronized (writeLock) {
             try {
                 store.write(uri, text);
-                lastSavedText = text;
+                if (!paged) {
+                    lastSavedText = text;
+                }
                 dirty = false;
                 savedInBackground = true;
                 saveFailedInBackground = false;
@@ -333,7 +500,10 @@ public class EditorActivity extends Activity {
     private void share() {
         Intent intent = new Intent(Intent.ACTION_SEND);
         intent.setType(SHARE_MIME_TYPE);
-        String text = editor.getText().toString();
+        if (paged) {
+            flushPage();
+        }
+        String text = paged ? fullText : editor.getText().toString();
         // Binder transactions are ~1 MB; large files are shared by URI only.
         if (canShareTextInline(text.length())) {
             intent.putExtra(Intent.EXTRA_TEXT, text);

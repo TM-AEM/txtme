@@ -9,6 +9,7 @@ import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 public class FileStoreEdgeTest {
@@ -62,6 +63,22 @@ public class FileStoreEdgeTest {
     @Test
     public void formatSizeAtOneMegabyteBoundary() {
         assertEquals("1.0 MB", FileStore.formatSize(1024L * 1024L));
+    }
+
+    @Test(expected = IOException.class)
+    public void missingInputStreamIsReported() throws Exception {
+        FileStore.readUtf8(null, 10);
+    }
+
+    @Test(expected = IOException.class)
+    public void streamReadFailureIsPropagated() throws Exception {
+        InputStream failing = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("provider failure");
+            }
+        };
+        FileStore.readUtf8(failing, 10);
     }
 
     @Test(expected = IOException.class)

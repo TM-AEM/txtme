@@ -57,6 +57,22 @@ public class DebouncerTest {
     }
 
     @Test
+    public void cancelThenRescheduleUsesFreshPendingRun() {
+        FakeScheduler scheduler = new FakeScheduler();
+        Runnable action = () -> {
+        };
+        EditorActivity.Debouncer debouncer = new EditorActivity.Debouncer(scheduler, 2000L, action);
+
+        debouncer.schedule();
+        debouncer.cancel();
+        debouncer.schedule();
+
+        assertEquals(2, scheduler.posts);
+        assertEquals(3, scheduler.removes);
+        assertSame(action, scheduler.pending);
+    }
+
+    @Test
     public void pendingRunInvokesAction() {
         FakeScheduler scheduler = new FakeScheduler();
         boolean[] ran = {false};

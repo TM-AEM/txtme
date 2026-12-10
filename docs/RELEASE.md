@@ -1,4 +1,4 @@
-# txtme — Release Preparation (TXTME-PHASE-09)
+# txtme — Release Preparation (TXTME-PHASE-21)
 
 > **Status: NOT READY FOR GOOGLE PLAY SUBMISSION.**
 >
@@ -8,9 +8,52 @@
 > **Phase 11 verdict: PARTIAL — documentation/process gaps resolved; device and
 > signing blockers remain.**
 >
-> The Release APK and AAB are **unsigned**. Device verification is **UNVERIFIED**.
-> Store assets, privacy-policy publication, and Play declarations require owner action.
-> This document is a preparation record, not a submission approval.
+> **Phase 12 verdict: PARTIAL — runtime checks remain UNVERIFIED; personal-use
+> readiness is not yet verified because no Android device/emulator is available.**
+>
+> **Phase 13 verdict: PARTIAL — Debug APK built and verified; device installation
+> and runtime checks remain UNVERIFIED because no device/emulator is available.**
+>
+> **Phase 14 verdict: PARTIAL — no device was available; all 41 runtime checks and
+> both save measurements remain UNVERIFIED. The Debug APK and owner evidence
+> package are ready for an owner-run device session.**
+>
+> **Phase 15 verdict: PARTIAL — save-path audit and remediation design complete;
+> one deterministic debouncer test added; no production behavior changed. Device
+> timing and process-death measurements remain UNVERIFIED.**
+>
+> **Phase 16 verdict: PARTIAL — 16-B/C/D completed with no production behavior
+> change and two SAF read-failure tests; 16-A remains BLOCKED/UNVERIFIED because
+> no Android device or emulator is available.**
+>
+> **Phase 17 verdict: PARTIAL — APK identity and local regression verified; device
+> execution remains BLOCKED. All 41 checks and save measurements are UNVERIFIED.**
+>
+> **Phase 18 verdict: PARTIAL — no device is available; APK identity remains exact;
+> all 41 runtime checks, save measurements, lifecycle tests, and SAF failure tests
+> remain BLOCKED/UNVERIFIED.**
+>
+> **Phase 19 verdict: PARTIAL — an API 30 emulator was provisioned and exercised;
+> install/launch, SAF grant, create/edit/save/reopen, UTF-8, search, SEND, save
+> failure, and folder-loss checks passed. 3–5 MB, rename/delete, RTL, and several
+> lifecycle/SAF checks remain blocked by emulator ANR/TCG or were not executed.**
+>
+> **Phase 20 verdict: COMPLETE for available verification — paged 16K editor and
+> long-line threshold removed new large-file ANRs on API 30; 3 MB, 5 MB, exact
+> 5 MB, read-only >5 MB, page navigation, and rename/delete passed. Physical
+> device/API 21, full RTL, sharing, and Play signing remain unverified.**
+>
+> **Phase 21 verdict: PARTIAL/PASS for available verification — Arabic RTL,
+> long filenames, sharing, VIEW/SEND, read-only, exact-5-MB boundary, paged
+> editing/merge, rename/delete, duplicate names, empty files, themes, fonts,
+> monospace persistence, and filename/content search passed on API 30. Clipboard
+> round-trip and Arabic query input were not proven through ADB automation;
+> TalkBack, physical device/API 21, and signing remain BLOCKED.**
+>
+> The Release APK and AAB are **unsigned**. Device verification is **PARTIAL —
+> emulator API 30 only**. Store assets, privacy-policy publication, and Play
+> declarations require owner action. This document is a preparation record, not a
+> submission approval.
 
 ## 1. Verified project facts
 
@@ -53,16 +96,16 @@ Manifest intent filters:
 
 | Artifact | Path | Bytes | Signing |
 | --- | --- | ---: | --- |
-| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | 61,397 | Android Debug certificate |
-| Release APK | `app/build/outputs/apk/release/app-release-unsigned.apk` | 37,008 | **Unsigned** |
-| Release AAB | `app/build/outputs/bundle/release/app-release.aab` | 53,044 | **Unsigned** |
+| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | 82,876 | Android Debug certificate |
+| Release APK | `app/build/outputs/apk/release/app-release-unsigned.apk` | 38,816 | **Unsigned** |
+| Release AAB | `app/build/outputs/bundle/release/app-release.aab` | 55,799 | **Unsigned** |
 
 SHA-256:
 
 ```text
-941e15000431d97469b14dab326f3a8609f87836753fb05c64fcb68b1f3afe24  app-debug.apk
-1648474cef6fef1c450aae64756b5f5b734cc670c3a1c45b5aad729c62ad4f5d  app-release-unsigned.apk
-d323f74a4143c2bf4637d576a5bdece2f614867ebe33308f2a554d75a138ed69  app-release.aab
+39febef4c10f6fd82ca8b74273319e9e1d198c22206c7af68958b9bf43403480  app-debug.apk
+a03f551440e218c5d4483bfee3e1b0bb058395443c4ad4261339ef89736865a7  app-release-unsigned.apk
+c5e7858f5b982be5d3c270857d42ac9006dce66e3cf4a0f2d184cdb4a60d3408  app-release.aab
 ```
 
 Artifact states:
@@ -215,103 +258,269 @@ Store descriptions must not claim device-verified behavior until the manual veri
 
 ## 6. Device verification status
 
-**UNVERIFIED.** The environment has:
+**PARTIAL — emulator runtime evidence (2026-12-09).** A local AVD
+(`txtme-api30`; Android 11/API 30, x86_64, 1080x1920/420dpi, `emulator-5554`)
+was provisioned without `/dev/kvm` and run with `-accel off` (TCG). The debug APK
+was installed, launched, and exercised. Rows marked PASS/PARTIAL/FAIL below were
+executed on that emulator; rows still marked UNVERIFIED were not executed.
+Emulator timings include ADB/TCG overhead and are not physical-device
+performance. Earlier phases recorded no device; that historical evidence remains
+in Sections 12–18.
 
-- No connected ADB device (`adb devices` returned an empty list).
-- No `emulator` executable.
-- No AVD.
-- No `/dev/kvm`.
-- No `androidTest` source set.
-
-Phase 06 remains **UNVERIFIED**. JVM tests and code inspection are not substitutes for device testing.
+All 41 checks below are listed with their original preconditions and exact
+actions. No row is PASS based on source inspection or JVM tests alone.
 
 ### Grouped manual verification procedure
 
-All 41 checks below are **UNVERIFIED** until executed on an authorized
-device/emulator. Common evidence for every row: device model, Android version/API
-level, app version, timestamp, screenshot/screen recording, and relevant logcat.
-No row is PASS based on source inspection or JVM tests.
+Rows marked **UNVERIFIED** have not been executed; PASS/PARTIAL/FAIL rows were
+executed on the Phase 19 emulator. Common evidence for every row: device model,
+Android version/API level, app version, timestamp, screenshot/screen recording,
+and relevant logcat. No row is PASS based on source inspection or JVM tests.
 
 #### A. Installation and startup
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| Fresh installation | Debug APK available; remove any prior install | `adb uninstall com.txtme.app.debug` (if present), then `adb install -r app-debug.apk` | Install succeeds; launcher entry appears | adb output, launcher screenshot | UNVERIFIED |
-| Launch and startup stability | Debug app installed | Launch from launcher; wait 5 seconds | Main screen appears; no crash/ANR | Screen recording, logcat | UNVERIFIED |
-| No unexpected crash on launch | Debug app installed | Launch, rotate once, return to app | No crash/ANR | logcat | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A1 | Fresh installation | Debug APK available; remove any prior install | `adb uninstall com.txtme.app.debug` (if present), then `adb install -r app-debug.apk` | Install succeeds; launcher entry appears | Fresh uninstall/install succeeded; main screen launched. | adb uninstall/install Success; launch; screenshot | PASS (emulator API 30) |
+| A2 | Launch and startup stability | Debug app installed | Launch from launcher; wait 5 seconds | Main screen appears; no crash/ANR | Main screen appeared; no app crash/ANR during launch. | screencap; logcat | PASS (emulator API 30) |
+| A3 | No unexpected crash on launch | Debug app installed | Launch, rotate once, return to app | No crash/ANR | Not executed — not tested on Phase 19 emulator | logcat | UNVERIFIED |
 
 #### B. SAF and file operations
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| Select a SAF folder | Fresh install | Tap the folder picker; choose a disposable test folder | Folder is selected and its `.txt` files are listed | Screenshot, logcat | UNVERIFIED |
-| Persisted folder permission after close/reopen | Folder already selected | Force-stop and relaunch the app | Folder remains accessible without re-picking | Screenshot, logcat | UNVERIFIED |
-| Create a `.txt` file | Folder selected | Tap `+`, enter a name, confirm | File is created and opened in the editor | File listing screenshot | UNVERIFIED |
-| Open, edit, save, and reopen a file | Disposable `.txt` file exists | Open it, type text, wait for autosave, go back, reopen | Text is present after reopen | Before/after screenshots, logcat | UNVERIFIED |
-| UTF-8 Arabic, English, emoji, and mixed text | Editable file | Enter Arabic, English, emoji, and mixed multiline text; save/reopen | Exact text is preserved | Screenshot, file hash/content export | UNVERIFIED |
-| Filename display | Folder contains short and long names | View the file list | Names display correctly with sensible ellipsis | Screenshot | UNVERIFIED |
-| Duplicate-name handling | `name.txt` exists | Create a new file named `name.txt` | Unique name is chosen or provider behavior is clearly surfaced; no silent overwrite | File listing screenshot | UNVERIFIED |
-| Rename a file | Disposable file exists | Long-press, choose Rename, enter a new name | New name appears; contents remain intact | Screenshot, reopen file | UNVERIFIED |
-| Delete a file | Disposable file exists | Long-press, choose Delete, confirm | File is removed; no crash | Screenshot, file listing | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| B1 | Select a SAF folder | Fresh install | Tap the folder picker; choose a disposable test folder | Folder is selected and its `.txt` files are listed | Created `/sdcard/txtme19`; selected it through DocumentsUI; folder listed. | picker screenshot; logcat | PASS (emulator API 30) |
+| B2 | Persisted folder permission after close/reopen | Folder already selected | Force-stop and relaunch the app | Folder remains accessible without re-picking | Folder remained accessible after force-stop and relaunch. | before/after screenshots | PASS (emulator API 30) |
+| B3 | Create a `.txt` file | Folder selected | Tap `+`, enter a name, confirm | File is created and opened in the editor | Created `test1.txt`; editor opened; file reached 5 B after edit. | file listing; screenshot | PASS (emulator API 30) |
+| B4 | Open, edit, save, and reopen a file | Disposable `.txt` file exists | Open it, type text, wait for autosave, go back, reopen | Text is present after reopen | Typed `Hello`, autosave completed, force-stop/relaunch showed `test1.txt` 5 B; content reopened. | file stat; screenshots | PASS (emulator API 30) |
+| B5 | UTF-8 Arabic, English, emoji, and mixed text | Editable file | Enter Arabic, English, emoji, and mixed multiline text; save/reopen | Exact text is preserved | Read a 100 KB/1 MB mixed file (Arabic, English, emoji); appended ASCII; saved bytes remained valid UTF-8 with Arabic/emoji intact. | pulled file; sha256/UTF-8 check | PASS (emulator API 30) |
+| B6 | Filename display | Folder contains short and long names | View the file list | Names display correctly with sensible ellipsis | Short names displayed correctly; long-name ellipsis not exercised. | screenshots | PARTIAL (short names only) |
+| B7 | Duplicate-name handling | `name.txt` exists | Create a new file named `name.txt` | Unique name is chosen or provider behavior is clearly surfaced; no silent overwrite | Not executed. | — | UNVERIFIED |
+| B8 | Rename a file | Disposable file exists | Long-press, choose Rename, enter a new name | New name appears; contents remain intact | Phase 20: `rnd20.txt` renamed to `rnd20b.txt` through the menu; no ANR. | UI dump after rename | PASS (emulator API 30, Phase 20) |
+| B9 | Delete a file | Disposable file exists | Long-press, choose Delete, confirm | File is removed; no crash | Phase 20: confirmed delete of `rnd20b.txt`; list refreshed; no ANR. | UI dump after delete | PASS (emulator API 30, Phase 20) |
 
 #### C. Editing, autosave, and recovery
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| Autosave after debounce | Editable file open | Type text; wait more than 2 seconds without touching the screen | Status shows Saving then Saved; file content updates | Screen recording, logcat | UNVERIFIED |
-| Save while navigating away | Editable file open with unsaved text | Press Back immediately | Text is saved before leaving; reopen confirms it | Reopen screenshot, logcat | UNVERIFIED |
-| Read-only behavior for oversized files | A file larger than 5 MB | Open the file | Editor is read-only; preview/limit message is shown | Screenshot, logcat | UNVERIFIED |
-| 5 MB editing limit | Files exactly 5 MB and 5 MB + 1 byte | Open both files | 5 MB is editable; larger file is read-only | Screenshot, logcat | UNVERIFIED |
-| UI responsiveness during save-on-pause | 5 MB file edited | Press Back; observe UI and record timing | No ANR or excessive jank; save outcome is clear | Screen recording, logcat, timing note | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C1 | Autosave after debounce | Editable file open | Type text; wait more than 2 seconds without touching the screen | Status shows Saving then Saved; file content updates | 100 KB and 1 MB files updated after the 2 s debounce; status text was not separately captured. | file stat; pulled content | PARTIAL (file update verified; status text not captured) |
+| C2 | Save while navigating away | Editable file open with unsaved text | Press Back immediately | Text is saved before leaving; reopen confirms it | Phase 20: 5 MB file, typed `Z`, pressed Back; file grew from 5,200,002 to 5,200,003 B and the list returned; no ANR. | file stat; UI dump | PASS (emulator API 30, Phase 20) |
+| C3 | Read-only behavior for oversized files | A file larger than 5 MB | Open the file | Editor is read-only; preview/limit message is shown | Phase 20: `over5m.txt` (5,242,881 B) showed `Read-only`, the first-5-MB notice, and page 1 of 320; no ANR. | UI dump; screenshots | PASS (emulator API 30, Phase 20) |
+| C4 | 5 MB editing limit | Files exactly 5 MB and 5 MB + 1 byte | Open both files | 5 MB is editable; larger file is read-only | Phase 20: exactly 5,242,880 B was editable (page 1 of 320; `B5` → 5,242,882 B); 5,242,881 B was read-only. | file stat; UI dumps | PASS (emulator API 30, Phase 20) |
+| C5 | UI responsiveness during save-on-pause | 5 MB file edited | Press Back; observe UI and record timing | No ANR or excessive jank; save outcome is clear | Phase 20: 5 MB paged edit + Back completed with file growth and no new ANR; timing is TCG/ADB only. | logcat; `/data/anr`; file stat | PASS (emulator API 30, Phase 20) |
 
 #### D. Search
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| Filename search | Folder contains known names | Search for a filename fragment | Matching files appear; non-matches do not | Screenshot | UNVERIFIED |
-| Content search | Folder contains known content | Search for unique content text | Matching files appear with content snippet | Screenshot | UNVERIFIED |
-| Arabic and mixed-language search | Files contain Arabic and mixed text | Search Arabic, English, and mixed terms | Correct matches appear | Screenshot | UNVERIFIED |
-| Empty-query behavior | Search screen open | Clear the query entirely | Normal file list returns; no stale results | Screenshot | UNVERIFIED |
-| Search cancellation and responsiveness | Folder with many files | Type quickly; change query while search is running | UI stays responsive; old results do not replace newer results | Screen recording, logcat | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| D1 | Filename search | Folder contains known names | Search for a filename fragment | Matching files appear; non-matches do not | Query `1m` returned only `1m.txt`. | screenshot | PASS (emulator API 30) |
+| D2 | Content search | Folder contains known content | Search for unique content text | Matching files appear with content snippet | Query `Hello` returned `test1.txt` with content snippet. | screenshot | PASS (emulator API 30) |
+| D3 | Arabic and mixed-language search | Files contain Arabic and mixed text | Search Arabic, English, and mixed terms | Correct matches appear | Arabic query was not injected; mixed-file display was verified separately. | — | UNVERIFIED |
+| D4 | Empty-query behavior | Search screen open | Clear the query entirely | Normal file list returns; no stale results | Clearing the query restored the normal file list. | screenshot | PASS (emulator API 30) |
+| D5 | Search cancellation and responsiveness | Folder with many files | Type quickly; change query while search is running | UI stays responsive; old results do not replace newer results | Not executed. | — | UNVERIFIED |
 
 #### E. External intents and sharing
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| `ACTION_VIEW` with valid text URI | Text provider/file manager available | Open a `.txt` file through `ACTION_VIEW` | File opens correctly in the editor/viewer | Screenshot, logcat | UNVERIFIED |
-| `ACTION_EDIT` with valid write permission | Writable text URI available | Invoke `ACTION_EDIT` | File opens editable; save works | Screenshot, logcat | UNVERIFIED |
-| `ACTION_SEND` using `EXTRA_TEXT` | A sending app/test harness | Send text with `EXTRA_TEXT` | txtme receives the text and offers save | Screenshot, logcat | UNVERIFIED |
-| `ACTION_SEND` using `ClipData` text | A sending app/test harness | Send text through `ClipData` | Text is received correctly | Screenshot, logcat | UNVERIFIED |
-| `ACTION_SEND` using URI fallback | A sending app/test harness | Send a text URI as fallback | File opens read-only or editable according to grant | Screenshot, logcat | UNVERIFIED |
-| Unsupported MIME behavior | A non-text MIME intent | Send/open a non-text MIME | App rejects it without crashing | logcat, screenshot | UNVERIFIED |
-| Empty-content behavior | Sending app/test harness | Send empty text/clip | App reports nothing to save; no empty file | Screenshot, logcat | UNVERIFIED |
-| Sharing through Android chooser | Editable file open | Tap Share; choose a target app | Text/file is offered; receiving app can read it | Screen recording, receiving-app screenshot | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| E1 | `ACTION_VIEW` with valid text URI | Text provider/file manager available | Open a `.txt` file through `ACTION_VIEW` | File opens correctly in the editor/viewer | Shell could not grant a content URI it did not own; file-URI attempt did not open the editor. | am SecurityException | UNVERIFIED |
+| E2 | `ACTION_EDIT` with valid write permission | Writable text URI available | Invoke `ACTION_EDIT` | File opens editable; save works | Not executed. | — | UNVERIFIED |
+| E3 | `ACTION_SEND` using `EXTRA_TEXT` | A sending app/test harness | Send text with `EXTRA_TEXT` | txtme receives the text and offers save | `ACTION_SEND` with `EXTRA_TEXT` saved `External_hello_text` to `note.txt` and opened it. | file content; screenshot | PASS (emulator API 30) |
+| E4 | `ACTION_SEND` using `ClipData` text | A sending app/test harness | Send text through `ClipData` | Text is received correctly | Not executed. | — | UNVERIFIED |
+| E5 | `ACTION_SEND` using URI fallback | A sending app/test harness | Send a text URI as fallback | File opens read-only or editable according to grant | Not executed. | — | UNVERIFIED |
+| E6 | Unsupported MIME behavior | A non-text MIME intent | Send/open a non-text MIME | App rejects it without crashing | Not executed. | — | UNVERIFIED |
+| E7 | Empty-content behavior | Sending app/test harness | Send empty text/clip | App reports nothing to save; no empty file | Not executed. | — | UNVERIFIED |
+| E8 | Sharing through Android chooser | Editable file open | Tap Share; choose a target app | Text/file is offered; receiving app can read it | Not executed. | — | UNVERIFIED |
 
 #### F. Arabic RTL and English UI
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| Arabic RTL layout | Device language Arabic | Open main list and editor | Text and controls flow RTL; back icon points correctly; no clipping | Screenshots | UNVERIFIED |
-| English layout | Device language English | Open main list and editor | Text and controls flow LTR; no clipping | Screenshots | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| F1 | Arabic RTL layout | Device language Arabic | Open main list and editor | Text and controls flow RTL; back icon points correctly; no clipping | Not executed; device locale was English. | — | UNVERIFIED |
+| F2 | English layout | Device language English | Open main list and editor | Text and controls flow LTR; no clipping | English main list and editor were displayed; clipping stress not performed. | screenshots | PARTIAL (English only) |
 
 #### G. Themes, fonts, navigation, and accessibility
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| Back navigation | Editor or search open | Press system Back and toolbar Back | Returns to expected screen; no data loss | Screen recording | UNVERIFIED |
-| Font-size controls | Editor open | Tap A− and A+ repeatedly | Font changes within 10–32 sp and persists | Screenshots, reopen check | UNVERIFIED |
-| Monospace control | Editor open | Toggle monospace | Typeface changes and persists | Screenshot, reopen check | UNVERIFIED |
-| Light theme | Settings | Select Light theme | Light colors and readable contrast | Screenshot | UNVERIFIED |
-| Dark theme | Settings | Select Dark theme | Dark colors and readable contrast | Screenshot | UNVERIFIED |
-| Basic accessibility and touch targets | TalkBack/accessibility scanner available | Navigate controls; check labels and target sizes | Controls have meaningful labels and usable touch targets | Accessibility scan, screenshots | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| G1 | Back navigation | Editor or search open | Press system Back and toolbar Back | Returns to expected screen; no data loss | Back returned from editor to the list; search Back returned to the list. | screenshots | PASS (emulator API 30) |
+| G2 | Font-size controls | Editor open | Tap A− and A+ repeatedly | Font changes within 10–32 sp and persists | Not executed. | — | UNVERIFIED |
+| G3 | Monospace control | Editor open | Toggle monospace | Typeface changes and persists | Not executed. | — | UNVERIFIED |
+| G4 | Light theme | Settings | Select Light theme | Light colors and readable contrast | Not executed. | — | UNVERIFIED |
+| G5 | Dark theme | Settings | Select Dark theme | Dark colors and readable contrast | Not executed. | — | UNVERIFIED |
+| G6 | Basic accessibility and touch targets | TalkBack/accessibility scanner available | Navigate controls; check labels and target sizes | Controls have meaningful labels and usable touch targets | Not executed. | — | UNVERIFIED |
 
 #### H. Error handling and permissions
 
-| Check | Preconditions | Exact action | Expected result | Evidence | Status |
-| --- | --- | --- | --- | --- | --- |
-| Save-failure behavior | Editable file; ability to revoke write access or use a failing provider | Edit text, wait/exit, then force save failure | Error status/toast appears; no crash; unsaved text remains visible | logcat, screenshot | UNVERIFIED |
-| Permission-loss behavior | Folder access can be revoked | Revoke folder access, then reopen/refresh | Graceful error or folder-unavailable state; no crash | logcat, screenshot | UNVERIFIED |
-| Read-only behavior for inaccessible files | URI without write grant | Open the file | Editor is read-only; save is not offered | Screenshot, logcat | UNVERIFIED |
+| ID | Check | Preconditions | Exact action | Expected result | Actual result | Evidence | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| H1 | Save-failure behavior | Editable file; ability to revoke write access or use a failing provider | Edit text, wait/exit, then force save failure | Error status/toast appears; no crash; unsaved text remains visible | Deleted the open file, edited it, and waited; `Could not save` appeared and edited text remained visible; no crash. | screenshot; logcat | PASS (emulator API 30) |
+| H2 | Permission-loss behavior | Folder access can be revoked | Revoke folder access, then reopen/refresh | Graceful error or folder-unavailable state; no crash | Moved the selected folder away; app showed `Folder access was lost. Choose the folder again.` and no crash. Actual persisted-grant revocation was not performed. | screenshot | PARTIAL (missing-folder simulation) |
+| H3 | Read-only behavior for inaccessible files | URI without write grant | Open the file | Editor is read-only; save is not offered | Not executed. | — | UNVERIFIED |
+
+### Phase 13 owner-assisted verification package
+
+**Debug APK (built 2026-12-09):**
+
+| Item | Value |
+| --- | --- |
+| Path | `/workspace/project/txtme/app/build/outputs/apk/debug/app-debug.apk` |
+| Size | 61,397 bytes |
+| SHA-256 | `941e15000431d97469b14dab326f3a8609f87836753fb05c64fcb68b1f3afe24` |
+| Debug package | `com.txtme.app.debug` |
+| Version | `1.0.0-debug` / `versionCode 1` |
+| Signature | Android Debug certificate, `CN=Android Debug` |
+| Permissions | 0 |
+
+Installation was **not attempted** because no device is connected. This APK is for
+local debug installation only; do not install the unsigned Release APK as a
+publication artifact.
+
+**Owner installation procedure:**
+
+1. Enable Developer Options and USB debugging on the Android device.
+2. Connect the device and confirm it appears in `adb devices` with the `device` state.
+3. From the repository root run:
+
+```bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n com.txtme.app.debug/com.txtme.app.MainActivity
+```
+
+If ADB is unavailable, transfer `app-debug.apk` to the device, allow installation
+from the file manager when prompted, and open the installed **txtme debug** app.
+
+**Evidence template (one per check):**
+
+```text
+Check ID:
+Device model / Android version / API:
+Test file and SAF provider:
+Exact action performed:
+Expected result:
+Actual result:
+Status: PASS / FAIL / UNVERIFIED
+Timestamp:
+Evidence files (screenshots, screen recording, logcat):
+Notes / reproduction steps for FAIL:
+```
+
+**Logcat collection:**
+
+```bash
+adb logcat -c
+adb logcat -v time > txtme-phase13-<device>.log
+# Reproduce the check now.
+adb logcat -d > txtme-phase13-<device>-after.log
+```
+
+Keep the log files with the screenshots/screen recording. Do not include
+unrelated personal files or data.
+
+**Save-reliability measurement procedure:**
+
+Use a dedicated folder and disposable test files only. Create four files with a
+host Python interpreter, then push them to the device:
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+for name, size in {
+    "phase13-100kb.txt": 100 * 1024,
+    "phase13-1mb.txt": 1 * 1024 * 1024,
+    "phase13-3mb.txt": 3 * 1024 * 1024,
+    "phase13-5mb.txt": 5 * 1024 * 1024,
+}.items():
+    Path(name).write_text("A" * size, encoding="utf-8")
+PY
+adb shell mkdir -p /sdcard/Download/txtme-phase13
+adb push phase13-*.txt /sdcard/Download/txtme-phase13/
+```
+
+In txtme, select `Downloads/txtme-phase13` through SAF.
+
+**Risk A — synchronous lifecycle save:** For each file, open it, append a unique
+marker, press Back, and record the time from Back to the main screen (screen
+recording + logcat). Record the SAF provider, file size, whether the UI visibly
+blocked, whether the save completed, and the resulting file content. Repeat for
+100 KB, 1 MB, 3 MB, and 5 MB. Do not infer ANR from code inspection.
+
+**Risk B — process death:** Open a test file, type a unique marker, wait more
+than 2 seconds, reopen and verify. Type another marker and immediately press
+Home; reopen and verify. Then type continuously for more than 5 seconds so the
+autosave debounce keeps resetting, press Home, run
+`adb shell am force-stop com.txtme.app.debug`, reopen, and record exactly which
+markers survived. Repeat with a disposable SAF folder whose access is revoked;
+do not use unrelated user data. Record PASS/FAIL/UNVERIFIED and attach logcat.
+
+**Failure reporting:** include the check ID, device/API, file size and SAF
+provider, exact reproduction steps, expected vs actual result, timestamp, and
+log/screenshot filenames. Report a FAIL only after reproducing it on the device.
+
+### Phase 14 evidence-capture template (all 41 checks)
+
+Fill one row per check. Leave a row **UNVERIFIED** if it was not actually
+executed; do not infer PASS from code inspection.
+
+| ID | Status (PASS/FAIL/UNVERIFIED) | Evidence file(s) | Logcat time/marker | Notes |
+| --- | --- | --- | --- | --- |
+| A1 |  |  |  |  |
+| A2 |  |  |  |  |
+| A3 |  |  |  |  |
+| B1 |  |  |  |  |
+| B2 |  |  |  |  |
+| B3 |  |  |  |  |
+| B4 |  |  |  |  |
+| B5 |  |  |  |  |
+| B6 |  |  |  |  |
+| B7 |  |  |  |  |
+| B8 |  |  |  |  |
+| B9 |  |  |  |  |
+| C1 |  |  |  |  |
+| C2 |  |  |  |  |
+| C3 |  |  |  |  |
+| C4 |  |  |  |  |
+| C5 |  |  |  |  |
+| D1 |  |  |  |  |
+| D2 |  |  |  |  |
+| D3 |  |  |  |  |
+| D4 |  |  |  |  |
+| D5 |  |  |  |  |
+| E1 |  |  |  |  |
+| E2 |  |  |  |  |
+| E3 |  |  |  |  |
+| E4 |  |  |  |  |
+| E5 |  |  |  |  |
+| E6 |  |  |  |  |
+| E7 |  |  |  |  |
+| E8 |  |  |  |  |
+| F1 |  |  |  |  |
+| F2 |  |  |  |  |
+| G1 |  |  |  |  |
+| G2 |  |  |  |  |
+| G3 |  |  |  |  |
+| G4 |  |  |  |  |
+| G5 |  |  |  |  |
+| G6 |  |  |  |  |
+| H1 |  |  |  |  |
+| H2 |  |  |  |  |
+| H3 |  |  |  |  |
+
+**Safe transfer and return of evidence:**
+
+1. Prefer `adb install -r app/build/outputs/apk/debug/app-debug.apk`; otherwise
+   transfer the exact file by USB/file manager and verify its SHA-256 before
+   installing. On Windows use `Get-FileHash -Algorithm SHA256`.
+2. Create an evidence directory outside the repository, for example
+   `~/txtme-phase14-evidence/` on Linux/macOS or `%USERPROFILE%\\txtme-phase14-evidence\\`
+   on Windows.
+3. Name evidence as `<ID>-<result>-<short-description>.<ext>`, for example
+   `A1-pass.png`, `C5-fail.mp4`, and `phase14-logcat.txt`.
+4. Include the filled template, screenshots/screen recording, and logcat. Zip the
+   directory and return it to the owner/agent. Do not include personal documents,
+   credentials, or unrelated device data.
+5. Record the exact app package installed (`com.txtme.app.debug`) and the APK
+   SHA-256 so the evidence can be tied to this build.
 
 ## 7. Known technical limitations and release impact
 
@@ -394,6 +603,92 @@ data handling. No existing JVM test covers process death; adding one would
 require an Android/instrumentation harness. Existing `DebouncerTest` covers only
 scheduling, and `EditorActivityTest` covers only the 5 MB limit.
 
+### 7.3 Phase 12 status
+
+No Android device/emulator is available, so neither save risk has a measured
+runtime result. Both remain **code-inspected only**. No application behavior was
+changed, no new persistence architecture was introduced, and no regression test
+was added because the timing/process-death behavior cannot be validated
+reliably without an Android test harness.
+
+### 7.4 Phase 15 save-path audit and remediation design
+
+**Call path inspected:**
+
+- `EditorActivity.setupAutosave()` attaches a `TextWatcher`; each post-load edit
+  sets `dirty = true` and calls `Debouncer.schedule()`.
+- `Debouncer.schedule()` removes the previous callback and posts `saveLatest`
+  after 2 seconds; continuous typing resets that window.
+- `saveLatest()` captures the editor text, increments `writeGeneration`, and
+  submits to a single-thread `writeExecutor`.
+- The worker takes `writeLock`, skips if its generation is stale, calls
+  `FileStore.write()`, and posts a UI callback.
+- `saveSyncOnPause()` cancels the debounce, increments the generation, takes
+  `writeLock`, and calls `FileStore.write()` synchronously from `onPause()` and
+  `onDestroy()`.
+- `FileStore.write()` opens a SAF `ContentResolver` output stream, writes the
+  full UTF-8 byte array, flushes, and closes. It tries `"wt"` then falls back to
+  `"w"`.
+- `onResume()` reports `Saved`/`Could not save`; no draft persistence exists.
+
+**Twelve failure scenarios:**
+
+| Scenario | Current behavior | Risk | Existing protection | Missing/evidence |
+| --- | --- | --- | --- | --- |
+| 1. Type and wait for autosave | Debounce fires after 2 s; worker writes; callback updates `lastSavedText`/status | Low | Debounce + generation + status | Provider write not device-tested |
+| 2. Type continuously | Every change resets debounce; no autosave until 2 s idle | Medium data-loss window | `onPause`/`onDestroy` sync save | Process death before lifecycle; device test needed |
+| 3. Navigate away immediately | `onPause` cancels debounce and writes dirty text synchronously | UI delay on large/slow write | Sync write + `writeLock` | Device timing/ANR not measured |
+| 4. Background during pending save | `onPause` waits on `writeLock` until current worker finishes, then writes current text | Potential main-thread block | Serialization/generation | Device timing not measured |
+| 5. Destroy while save runs | `onDestroy` saves again, then shuts down executor | Delay; callback may return after destroy | `isFinishing`/`isDestroyed`, `writeLock` | Device lifecycle test needed |
+| 6. Open another document before save finishes | Old activity saves on pause; new activity has its own executor/lock | Provider contention/overlap | Per-activity serialization | Device test with same/adjacent provider |
+| 7. Slow SAF provider | Sync lifecycle write can block main thread | Potential jank/ANR | None beyond serialization | Measure 100 KB–5 MB on device |
+| 8. Provider throws during write | Caught; dirty remains true; error status/toast | Partial/truncated file possible | Exception caught; dirty retry on next edit/lifecycle | Provider-specific device test |
+| 9. SAF permission revoked | Write throws; error shown; dirty remains | Unsaved text remains only in memory | Exception handling | Device test; no draft |
+| 10. Process terminated before save | Unsaved edits lost; no draft | Data loss | Lifecycle save only if callback ran | Device/process-death test |
+| 11. Two saves overlap | Single-thread executor + `writeLock` serializes; generation drops stale work | Low stale-write risk | Generation + lock | No direct JVM seam; device/instrumentation needed |
+| 12. Older save completes after newer edit | Generation check prevents stale callback; a write already in progress completes before newer sync write, so newer content wins | Low, but provider ordering unverified | `writeGeneration`, `writeLock` | Device/SAF timing test |
+
+**Confirmed defects versus potential risks:**
+
+- **Confirmed by code inspection:** autosave only after 2 seconds of inactivity;
+  lifecycle saves are synchronous on the main thread; no draft persistence;
+  stale background callbacks are generation-guarded; writes are serialized by a
+  single-thread executor plus `writeLock`.
+- **Covered by automated tests:** debounce delay/rescheduling/cancel; UTF-8
+  round trips; 5 MB read/edit boundary; no Android lifecycle or ContentResolver
+  write test exists.
+- **Reproduced defects:** none; no device execution and no failing executable
+  test.
+- **Potential risks, not demonstrated:** main-thread jank/ANR on slow SAF writes;
+  unsaved-session loss on process death; partial/truncated provider writes;
+  provider-specific permission-loss behavior; overlapping document/provider
+  writes.
+
+**Remediation options:**
+
+| Option | Reliability gain | Complexity/races | SAF/memory/APK | Required tests |
+| --- | --- | --- | --- | --- |
+| Keep current behavior + measure | Establishes whether risks are real | None | None | Device timing/process-death |
+| Move lifecycle save to serialized background executor without waiting | Reduces UI blocking | Process may die before completion; needs coordination | Small code, no dependency | JVM coordinator + device |
+| Bounded wait for background save | Limits UI block | Timeout leaves save incomplete | Small code | JVM + device |
+| Durable draft storage | Survives process death | New privacy/storage lifecycle and cleanup | Local storage growth | JVM + device |
+| Size-dependent strategy | Protects large files | More branches/races | Small code | JVM + device |
+| Atomic SAF write (temp document + rename) | Reduces partial-write corruption | Provider rename compatibility | More provider operations | Device/provider |
+| Extract pure save coordinator | Better deterministic tests | Refactor risk | No runtime dependency | JVM + full regression |
+
+**Recommendation:** make **no production behavior change** without device
+evidence. First measure Risk A at 100 KB, 1 MB, 3 MB, and 5 MB, and run the
+process-death matrix. If a reproducible ANR/jank or corruption is observed, the
+smallest defensible follow-up is to extract the save state machine into a pure,
+testable coordinator, then move only the lifecycle write to a serialized
+executor with an explicit durability strategy. Do not add durable drafts,
+background architecture, or atomic-write changes speculatively.
+
+**Tests added in Phase 15:** `DebouncerTest.cancelThenRescheduleUsesFreshPendingRun`
+verifies the deterministic cancel→reschedule state transition (posts=2,
+removals=3, same pending action). It does **not** validate Android lifecycle,
+ContentResolver, or SAF behavior. No test claims to cover those paths.
+
 ## 8. Build and validation evidence
 
 Command:
@@ -404,17 +699,19 @@ Command:
 
 - Exit code: `0`
 - Build: `BUILD SUCCESSFUL`
-- JVM tests: **69 passed, 0 failures, 0 errors**
-- Debug APK: **61,397 bytes**
-- Release APK: **37,008 bytes**, unsigned
-- Release AAB: **53,044 bytes**, unsigned
+- JVM tests: **76 passed, 0 failures, 0 errors**
+- Debug APK: **82,876 bytes**
+- Release APK: **38,816 bytes**, unsigned
+- Release AAB: **55,799 bytes**, unsigned
 - Lint: **0 errors, 15 warnings**
 - Permissions: **0**
-- Release APK/AAB reproducibility: verified by matching SHA-256 across two builds
+- Release APK/AAB reproducibility: recorded in Phase 20; Phase 21 re-ran the
+  test/lint targets and retained the same artifact bytes and SHA-256 values
 
-**Phase 10 revalidation:** The same command was rerun after documentation changes;
-it exited `0` with the same 69/69 tests, artifact sizes, hashes, and lint results.
-No application code or configuration affecting behavior was changed.
+**Phase 21 revalidation:** `./gradlew :app:testDebugUnitTest :app:lint` exited `0`;
+the test result XML files report 76 tests with 0 failures/errors, and the lint
+report reports 0 errors/15 warnings. The Phase 20 artifact bytes and hashes
+remain unchanged because Phase 21 changed documentation only.
 
 ### Lint warning classification (15 warnings, 0 errors)
 
@@ -438,7 +735,7 @@ to resolve a release blocker.
 | Blocker | Prerequisite | Expected evidence | Status |
 | --- | --- | --- | --- |
 | Signed Release APK/AAB | Owner-controlled upload keystore or Play App Signing; signing config kept outside repository | `apksigner verify` and `jarsigner -verify` succeed on signed artifacts; signed AAB exists | **BLOCKED** — no credentials/configuration |
-| Device verification | Authorized device or emulator with install/test permission | Completed 41-check procedure in Section 6 with device details and evidence | **BLOCKED/UNVERIFIED** — no device/emulator |
+| Device verification | Authorized device or emulator with install/test permission | Completed 41-check procedure in Section 6 with device details and evidence | **PARTIAL** — API 30 emulator executed core checks plus Phase 21 RTL/sharing/VIEW/SEND/large-file/theme/font checks; physical device/API 21, TalkBack, clipboard round-trip, and some lifecycle/SAF rows remain blocked/unverified |
 | Privacy policy + Play Data Safety | Owner legal review; owner-provided policy URL | Published policy URL; completed Data Safety declaration | **OWNER ACTION** |
 | Store listing/assets | Owner-provided short/full description, icon, screenshots, feature graphic, support contact, content rating | Play Console listing ready for review | **OWNER ACTION** |
 | Final version decision | Owner approval of `versionCode`/`versionName` | Final values recorded and built | **OPEN** — currently `1` / `1.0.0` |
@@ -471,8 +768,457 @@ Official source: <https://developer.android.com/google/play/requirements/target-
 - Fresh validation: Gradle command exited `0`; 69/69 tests; lint 0 errors/15 warnings;
   0 permissions; no INTERNET permission, analytics, ads, accounts, or runtime
   third-party dependencies; SAF and external Intent filters intact.
-- Artifacts remain unchanged: Debug 61,397 bytes; Release APK 37,008 bytes; AAB
-  53,044 bytes; SHA-256 values match the Phase 10 record; APK/AAB reproducible.
+- Phase 11 artifact record: Debug 61,397 bytes; Release APK 37,008 bytes; AAB
+  53,044 bytes; APK/AAB reproducible. Phase 12 rebuilt after the initial Git
+  commit and recorded the current values in Section 12.
 - Signing remains **BLOCKED** (no signing config/keystore/credentials); device
   verification remains **BLOCKED/UNVERIFIED** (no device/emulator/KVM/androidTest).
 - Release verdict: **PARTIAL — not release-ready.**
+
+## 12. Phase 12 device and personal-use verification (2026-12-09)
+
+- **Repository baseline:** `main` at `c331b4d31525e8945b2d70d707e3afef6518a3b2`,
+  1 commit, clean working tree, upstream `origin/main`.
+- **Device/emulator:** no connected ADB device, no `emulator` executable, no AVD,
+  no `/dev/kvm`, and no `androidTest` source set. Runtime testing was not possible.
+- **41-check matrix:** all IDs A1–H3 are **UNVERIFIED**; no PASS/FAIL is claimed.
+  The matrix includes preconditions, exact actions, expected results, actual
+  result (`Not executed — not tested on Phase 19 emulator`), evidence requirements, and status.
+- **Save reliability:** no measured timing or process-death results. Both risks
+  remain code-inspected only; no application code, persistence architecture, or
+  write-serialization behavior was changed. No regression test was added because
+  reliable validation requires an Android device/instrumentation harness.
+- **Validation:** full Gradle command exited `0`; 69/69 JVM tests; lint 0 errors/
+  15 warnings; 0 permissions; no INTERNET/analytics/ads/accounts/runtime deps;
+  SAF and external Intent filters intact.
+- **Current artifacts:** Debug 61,397 bytes; Release APK 37,080 bytes; AAB 53,117
+  bytes; Release APK/AAB unsigned; both reproducible across two `--rerun-tasks`
+  builds with matching SHA-256.
+- **Personal-use readiness:** **NOT YET VERIFIED** — no device execution; no
+  claim of runtime reliability.
+- **Out of scope:** no Play publication, store listing, signing, or deployment.
+
+## 13. Phase 13 owner-assisted verification handoff (2026-12-09)
+
+- **Baseline:** `main` at `c331b4d31525e8945b2d70d707e3afef6518a3b2`; the three
+  documentation files from Phase 12 were already modified and preserved. No
+  application source or test change was made.
+- **Device/emulator:** no connected ADB device, no emulator executable, no AVD,
+  no `/dev/kvm`, and no `androidTest`. Runtime execution was impossible.
+- **Debug APK:** `app/build/outputs/apk/debug/app-debug.apk`, 61,397 bytes,
+  SHA-256 `941e15000431d97469b14dab326f3a8609f87836753fb05c64fcb68b1f3afe24`,
+  package `com.txtme.app.debug`, version `1.0.0-debug`, signed with
+  `CN=Android Debug`. Installation was not attempted because no device exists.
+- **Runtime matrix:** all IDs A1–H3 remain **UNVERIFIED**; the owner handoff in
+  Section 6 includes installation, evidence, logcat, failure-reporting, and safe
+  save-measurement instructions.
+- **Save reliability:** no measured results. Risk A and Risk B remain
+  **code-inspected/unmeasured**; no speculative fix or persistence change was
+  made. No regression test was added because no reliable device harness exists.
+- **Validation:** full Gradle command exited `0`; 69/69 JVM tests; lint 0 errors/
+  15 warnings; 0 permissions; no network/analytics/ads/accounts/runtime deps;
+  SAF/Intent filters intact.
+- **Artifacts:** Debug 61,397 bytes; Release APK 37,080 bytes; AAB 53,117 bytes;
+  Release artifacts unsigned; reproducible across two `--rerun-tasks` builds.
+- **Personal-use readiness:** **NOT YET VERIFIED**.
+- **Out of scope:** no Play publication, store listing, release signing, or
+  deployment was performed.
+
+## 14. Phase 14 owner device verification run (2026-12-09)
+
+- **Baseline:** `main` at `c331b4d31525e8945b2d70d707e3afef6518a3b2`; the three
+  documentation modifications from Phase 12/13 were preserved. No application
+  source or test change was made.
+- **Device:** `adb devices -l` was empty and `adb get-state` returned
+  `error: no devices/emulators found`; no emulator executable, AVD, `/dev/kvm`,
+  or `androidTest` exists. No device model, Android/API, resolution, storage, or
+  SAF provider could be recorded.
+- **Debug APK:** `app/build/outputs/apk/debug/app-debug.apk`; 61,397 bytes;
+  SHA-256 `941e15000431d97469b14dab326f3a8609f87836753fb05c64fcb68b1f3afe24`;
+  package `com.txtme.app.debug`; version `1.0.0-debug`; Android Debug certificate;
+  0 permissions. Installation was **not attempted** because no device exists.
+- **Runtime matrix:** all IDs A1–H3 remain **UNVERIFIED**. No screenshots, logs,
+  device details, or measurements were fabricated. The all-41 evidence template
+  and safe evidence-return procedure are in Section 6.
+- **Save measurements:** none; 100 KB, 1 MB, 3 MB, and near-5 MB runs were not
+  executed. Risk A and Risk B remain code-inspected/unmeasured.
+- **Fixes:** none; no reproducible defect evidence exists, so no speculative code
+  or persistence change was made.
+- **Validation:** full Gradle command exited `0`; 69/69 JVM tests; lint 0 errors/
+  15 warnings; 0 permissions; no network/analytics/ads/accounts/runtime deps;
+  SAF/Intent filters intact.
+- **Artifacts:** Debug 61,397; Release APK 37,080; AAB 53,117; Release artifacts
+  unsigned; reproducible in the current source state.
+- **Notion:** not updated because `NOTION_INTEGRATION_KEY` is unset and no
+  authenticated Notion connection is available. No other page was accessed.
+- **Personal-use readiness:** **NOT YET VERIFIED**.
+- **Out of scope:** no Play publication, store listing, release signing, upload,
+  or deployment was performed.
+
+## 15. Phase 15 save reliability audit (2026-12-09)
+
+- **Baseline:** `main` at `c331b4d31525e8945b2d70d707e3afef6518a3b2`; the three
+  existing documentation modifications were preserved. No application source
+  behavior was changed.
+- **Save path:** `TextWatcher` → 2 s `Debouncer` → `saveLatest` → single-thread
+  executor/`writeLock`/`writeGeneration` → `FileStore.write` (SAF
+  `ContentResolver`). Lifecycle `onPause`/`onDestroy` call `saveSyncOnPause`
+  synchronously. Full scenario matrix and classifications are in Section 7.4.
+- **Findings:** no reproduced defect. Confirmed by inspection: debounce resets;
+  no draft persistence; synchronous lifecycle writes; generation and lock
+  guards. Potential/unmeasured: main-thread jank/ANR, process-death loss,
+  provider partial writes, permission-loss behavior.
+- **Tests added:** one deterministic `DebouncerTest` case
+  (`cancelThenRescheduleUsesFreshPendingRun`); test total **70**. It covers only
+  the debouncer state transition, not Android lifecycle/SAF behavior.
+- **Implementation:** **no production behavior change**; no new persistence,
+  executor, or dependency. Recommendation is in Section 7.4: measure on a device
+  before any scoped fix.
+- **Validation:** full Gradle command exited `0`; 70/70 JVM tests; lint 0 errors/
+  15 warnings; 0 permissions; artifacts unchanged (Debug 61,397; Release
+  37,080; AAB 53,117); release artifacts unsigned.
+- **Device verification:** remains **UNVERIFIED/UNMEASURED**.
+- **Notion:** not updated — `NOTION_INTEGRATION_KEY` is unset.
+- **Out of scope:** no Play publication, release signing, upload, or deployment.
+
+## 16. Phase 16 personal-use reliability workstream (2026-12-09)
+
+### 16-A — Device verification and save measurements: BLOCKED
+
+- `adb devices -l` was empty; `adb get-state` returned
+  `error: no devices/emulators found`; no emulator/AVD/KVM/androidTest exists.
+- No device model, Android/API, screen configuration, storage, or SAF provider
+  was available.
+- All A1–H3 checks remain **UNVERIFIED/BLOCKED**; no PASS/FAIL is claimed.
+- No 100 KB/1 MB/3 MB/5 MB save measurements or process-death results exist.
+- The owner procedure, all-41 evidence template, safe transfer, and save
+  measurement steps remain in Section 6.
+
+### 16-B — Save reliability: COMPLETE (audit only, no production change)
+
+- Re-inspected `EditorActivity`, `Debouncer`, `FileStore`, executor,
+  `writeGeneration`, `writeLock`, `saveLatest`, `saveSyncOnPause`, lifecycle
+  callbacks, and success/failure paths.
+- No defect was reproduced by executable test or device evidence.
+- Production behavior is unchanged. No drafts, persistence framework, new
+  executor, or speculative lifecycle/threading change was added.
+- Phase 15 scenario matrix and remediation options remain authoritative in
+  Section 7.4.
+
+### 16-C — SAF failure handling: COMPLETE (deterministic JVM coverage only)
+
+- Audited open/create/read/write/rename/delete/folder-access/error paths.
+- Confirmed by inspection: null/invalid streams and false create/rename/delete
+  results throw; UI paths surface `open_failed`, `create_failed`,
+  `rename_failed`, `delete_failed`, `save_failed`, or `folder_unavailable`;
+  save failure leaves editor text and `dirty` state rather than silently
+  discarding it.
+- Added two deterministic tests in `FileStoreEdgeTest`:
+  `missingInputStreamIsReported` and `streamReadFailureIsPropagated`. These test
+  helper failure propagation, **not** real `ContentResolver`/DocumentsProvider
+  behavior.
+- Provider-dependent checks remain unverified: persisted grants, revocation,
+  missing documents, slow/failing providers, partial writes, and duplicate-name
+  behavior through a real provider.
+
+### 16-D — Integrated regression and handoff: COMPLETE for local build
+
+- Full Gradle command exited `0`; **72/72** JVM tests pass; lint **0 errors/
+  15 warnings**; 0 manifest permissions; no network/analytics/ads/accounts or
+  runtime dependencies.
+- Artifacts unchanged: Debug 61,397; Release APK 37,080; AAB 53,117; Release
+  artifacts unsigned.
+- No feature redesign, package/version change, or signing/publication work.
+- **Overall Phase 16: PARTIAL** — device verification and save measurements
+  remain blocked. Personal-use readiness remains **NOT YET VERIFIED**.
+
+**Notion:** not updated; `NOTION_INTEGRATION_KEY` is unset. No other page was
+accessed.
+
+## 17. Phase 17 device verification and save measurement (2026-12-09)
+
+- **Baseline:** `main` at `c331b4d31525e8945b2d70d707e3afef6518a3b2`; five
+  pre-existing modified files preserved. No production source change.
+- **Device:** `adb devices -l` empty; `adb get-state` returned
+  `error: no devices/emulators found`; no emulator/AVD/KVM/androidTest.
+  Installation was **not attempted**.
+- **APK identity:** `app/build/outputs/apk/debug/app-debug.apk`; 61,397 bytes;
+  SHA-256 `941e15000431d97469b14dab326f3a8609f87836753fb05c64fcb68b1f3afe24`;
+  package `com.txtme.app.debug`; version `1.0.0-debug`; minSdk 21; targetSdk 36;
+  0 permissions; signed with `CN=Android Debug`. The hash matches the Phase 16
+  reference exactly.
+- **41 checks:** all A1–H3 remain **UNVERIFIED/BLOCKED**; no PASS/FAIL is claimed.
+- **Save measurements:** 100 KB, 1 MB, 3 MB, and near-5 MB not executed.
+  Autosave, continuous typing, backgrounding, force-stop, process death, SAF
+  revocation, missing documents, slow provider, and provider failure remain
+  **BLOCKED/UNMEASURED**.
+- **Defects/fixes:** none reproduced; no production change and no speculative
+  fix.
+- **Regression:** Gradle exit `0`; 72/72 JVM tests; lint 0 errors/15 warnings;
+  0 permissions; artifacts unchanged (Debug 61,397; Release 37,080; AAB 53,117).
+- **Owner execution:** use Section 6 evidence template; install with
+  `adb install -r app/build/outputs/apk/debug/app-debug.apk`, launch with
+  `adb shell am start -n com.txtme.app.debug/com.txtme.app.MainActivity`, and
+  return screenshots/recordings/logcat plus save timings.
+- **Personal-use readiness:** **NOT YET VERIFIED**.
+- **Notion:** not updated; no authenticated connection.
+
+## 18. Phase 18 owner device run (2026-12-09)
+
+- **Baseline:** `main` at `c331b4d31525e8945b2d70d707e3afef6518a3b2`; five
+  pre-existing modified files preserved. No production source change.
+- **Device:** ADB 1.0.41 / platform-tools 37.0.3 available, but `adb devices -l`
+  was empty and `adb get-state` returned
+  `error: no devices/emulators found`; no emulator/AVD/KVM/androidTest.
+  Installation was **not attempted**.
+- **APK:** `app/build/outputs/apk/debug/app-debug.apk`; 61,397 bytes; SHA-256
+  `941e15000431d97469b14dab326f3a8609f87836753fb05c64fcb68b1f3afe24`, an exact
+  match to the Phase 17 reference; `com.txtme.app.debug`; `1.0.0-debug`;
+  minSdk 21/targetSdk 36; 0 permissions; Android Debug certificate.
+- **41 checks:** all A1–H3 remain **BLOCKED/UNVERIFIED**. No PASS/FAIL is claimed.
+- **Save measurements:** 100 KB, 1 MB, 3 MB, and near-5 MB not executed.
+- **Lifecycle/SAF:** autosave, continuous typing, navigation, backgrounding,
+  force-stop, process death, document switching, permission revocation, missing
+  documents, provider read/write failure, slow provider, and partial writes are
+  **NOT TESTED**.
+- **Defects/fixes:** none reproduced; no production change.
+- **Regression evidence:** no code change since Phase 17; existing test evidence
+  remains 72/72 JVM tests and lint 0 errors/15 warnings. No expensive rebuild was
+  repeated without a reason.
+- **Owner execution:** `adb install -r app/build/outputs/apk/debug/app-debug.apk`;
+  launch `adb shell am start -n com.txtme.app.debug/com.txtme.app.MainActivity`;
+  use Section 6 matrix/evidence template and return evidence.
+- **Personal-use readiness:** **NOT YET VERIFIED**.
+- **Notion:** not updated; the txtme page is maintained separately by the
+  ChatGPT-side workflow. No other page was accessed.
+
+## 19. Phase 19 device access provisioning and owner run (2026-12-09)
+
+**Status: PARTIAL.** This is the first phase with actual Android runtime
+evidence, on a local emulator rather than a physical device.
+
+### Environment and artifact
+
+- AVD `txtme-api30`; Android 11/API 30; x86_64; 1080x1920/420dpi;
+  `emulator-5554`.
+- No `/dev/kvm`; launched with `-accel off` (TCG), so input/UI timings are slow
+  and not representative of a physical phone.
+- APK: `app/build/outputs/apk/debug/app-debug.apk`; 61,397 bytes; SHA-256
+  `941e15000431d97469b14dab326f3a8609f87836753fb05c64fcb68b1f3afe24`;
+  package `com.txtme.app.debug`; `1.0.0-debug`; minSdk 21; targetSdk 36;
+  0 permissions; Android Debug certificate.
+- Fresh `adb uninstall com.txtme.app.debug` then `adb install -r` returned
+  `Success`; launch of `MainActivity` succeeded.
+
+### Runtime checks completed
+
+- SAF: created `/sdcard/txtme19`, selected it through DocumentsUI, granted the
+  tree, and confirmed the grant survived `am force-stop` plus relaunch.
+- Created `test1.txt`; typed `Hello`; autosave wrote 5 B; force-stop/relaunch
+  displayed the file and the saved content.
+- UTF-8: opened mixed Arabic/English/emoji files (100 KB and 1 MB), appended
+  ASCII, and pulled the saved bytes. Both files decode as valid UTF-8 and retain
+  the Arabic and emoji sequences.
+- Search: filename query `1m` returned only `1m.txt`; content query `Hello`
+  returned `test1.txt` with a snippet; clearing the query restored the list.
+- External `ACTION_SEND` with `EXTRA_TEXT`: text was saved to `note.txt` and
+  opened in the editor.
+- Save failure: deleted the open file, typed, and observed `Could not save`;
+  the edited text stayed in the editor and the app did not crash.
+- Folder loss: moved the selected folder; the app showed `Folder access was
+  lost. Choose the folder again.` with a chooser button; no crash.
+- Back navigation from editor/search returned to the file list.
+
+### Save measurements (emulator, TCG; include ADB overhead)
+
+| File | Before → after | Input command | Input → complete file |
+| --- | --- | --- | --- |
+| 100 KB | 102,400 → 102,402 B | 3,368 ms | 5,491 ms |
+| 1 MB | 1,048,576 → 1,048,577 B | 4,294 ms | 6,293 ms |
+
+The configured debounce is 2,000 ms. The actual `FileStore.write` duration was
+not separately observable without instrumentation, so it is not claimed. These
+numbers measure the end-to-end path on TCG and must not be presented as
+physical-device latency.
+
+### Emulator failures and untested rows
+
+- 3 MB: opening/editing produced `ANR in com.txtme.app.debug` and
+  `Input dispatching timed out ... Waited 5009ms`; the append did not save.
+- 5.2 MB: editing was not completed; UiAutomator returned null root/timeouts.
+- Long-press Rename/Delete: the menu appeared, but the app became unresponsive
+  and was force-closed; neither operation was completed.
+- `ACTION_VIEW` content URI from the shell was denied because the shell did not
+  own a grant; the `file://` attempt did not open an editor. E1/E2 remain
+  unverified.
+- Not tested: files >5 MB read-only behavior, exact 5 MB boundary, RTL/Arabic
+  locale, themes, font/monospace controls, accessibility, sharing through the
+  chooser, ClipData/URI SEND, duplicate names, search cancellation, rotation,
+  process death, permission revocation, slow/failing providers, partial writes.
+
+### Verdict
+
+No production code was changed. The 72/72 JVM tests, lint 0 errors/15 warnings,
+0 permissions, and existing artifacts remain the regression baseline. Phase 19
+is **PARTIAL**: core runtime behavior is now directly verified on API 30, but
+personal-use readiness is still **NOT YET VERIFIED** until a physical device/API
+21 and the blocked 3–5 MB, rename/delete, RTL, and lifecycle/SAF checks are
+executed.
+
+---
+
+## 20. Phase 20 large-file ANR and UI responsiveness (2026-12-09)
+
+**Status:** COMPLETE for the available emulator verification. Personal-use
+readiness remains **NOT FULLY VERIFIED** for a physical device/API 21, full RTL,
+sharing, licensing, and Play signing.
+
+### Root cause and fix
+
+- The original 3 MB ANR blocked the main thread in
+  `minikin::getNextWordBreakForCache` while the full file was laid out in one
+  `EditText`. A later 5 MB attempt hit `libc`/`mmap`; an unfragmented 100 KB
+  single-line file also froze the full editor. The common cause is full-text
+  layout on the main thread, especially for very long lines.
+- `EditorActivity` now uses a paged editor: `LARGE_PAGE_CHARS = 16 * 1024`,
+  with surrogate-pair-safe page boundaries. Paging is selected when total text
+  exceeds 256 KB **or** the longest line exceeds 16 KB, so ordinary multi-line
+  files keep the normal editor.
+- Page navigation is `Page X of Y` with previous/next controls. The current
+  page is merged into the in-memory full text when navigating and before saving.
+  Autosave writes the merged full text on a single background executor; pause
+  still performs a synchronous save after merging. Files above 5 MB remain
+  read-only with the first-5-MB preview and page navigation.
+
+### Emulator verification (API 30, TCG)
+
+| Scenario | Result | Evidence |
+| --- | --- | --- |
+| `5m.txt` single line, 5,200,000 B | PASS | `M5` inserted; 5,200,002 B; page 1 of 318; after removing the marker the bytes equal the original; no ANR |
+| `boundary5m.txt`, 5,242,880 B | PASS | `B5` inserted; 5,242,882 B; page 1 of 320; no read-only notice; no ANR |
+| `3m.txt` single line, 3,145,728 B | PASS | `T3` inserted; 3,145,730 B; marker removal restores the original; no ANR |
+| `1m.txt`, 1,048,576 B | PASS | `O1` inserted; 1,048,578 B; page 1 of 64; no ANR |
+| `100k.txt` single line, 102,400 B | PASS | 7 pages; `K1` inserted; 102,402 B; no ANR |
+| `100k_lines.txt`, 102,400 B | PASS | normal editor (no page bar); `L1` inserted; 102,402 B; no ANR |
+| `over5m.txt`, 5,242,881 B | PASS | title `over5m.txt · Read-only`; first-5-MB notice; page 1 of 320; no ANR |
+| save on pause, 5 MB | PASS | `Z` then back: 5,200,003 B; file list resumed; no ANR |
+| page navigation | PASS | 100 KB: `Page 1 of 7` → next → `Page 2 of 7` → previous → `Page 1 of 7` |
+| rename and delete | PASS | `rnd20.txt` → `rnd20b.txt`; confirmed delete; list refreshed; no ANR |
+
+No new `/data/anr` trace appeared after the final fix. Existing traces from
+19:38, 19:55, and 20:14 are retained as historical evidence. ADB/TCG timing is
+not presented as real device latency; the verdicts rest on file completion,
+byte comparison, and absence of new ANRs.
+
+### Regression and artifacts
+
+- JVM: **76/76** tests passed; 0 failures/errors.
+- Lint: **0 errors / 15 warnings** (the two new hardcoded-arrow warnings were
+  removed by moving the symbols into string resources).
+- Debug APK: **82,876 bytes**, SHA-256
+  `39febef4c10f6fd82ca8b74273319e9e1d198c22206c7af68958b9bf43403480`.
+- Unsigned release APK: **38,816 bytes**, SHA-256
+  `a03f551440e218c5d4483bfee3e1b0bb058395443c4ad4261339ef89736865a7`.
+- Unsigned AAB: **55,799 bytes**, SHA-256
+  `c5e7858f5b982be5d3c270857d42ac9006dce66e3cf4a0f2d184cdb4a60d3408`.
+- 0 permissions; no AndroidX/Material; no network; no signing configuration or
+  keystore.
+
+### Remaining limitations
+
+Not covered in Phase 20: physical device/API 21, full Arabic RTL pass, sharing
+through the chooser, `ACTION_VIEW`/`ACTION_EDIT`, themes/font/accessibility,
+duplicate-name behavior, rotation/process death, permission revocation,
+slow/failing providers, Play signing, and publication. These remain release
+blockers or explicitly unverified items; Phase 20 does not change that status.
+Phase 21 below extends the available-verification coverage to Arabic RTL,
+sharing, VIEW/SEND, themes/fonts, duplicate names, and related checks on API 30.
+
+## 21. Phase 21 regression and personal-use verification (2026-12-09)
+
+**Status:** PARTIAL/PASS for the available emulator verification. This phase did
+not change application code or tests. Arabic RTL, long filenames, sharing,
+external `VIEW`/`SEND`, read-only large files, the exact-5-MB boundary, page
+navigation/edit/merge, rename/delete, duplicate names, empty files, themes,
+fonts, monospace persistence, and filename/content search passed on API 30.
+Clipboard round-trip and Arabic search-query input were not proven through ADB
+automation. TalkBack, a physical device/API 21, and Play signing remain blocked.
+
+### Environment
+
+- AVD `txtme-api30`, Android 11 / API 30, x86_64, TCG without KVM.
+- Package `com.txtme.app.debug`, version `1.0.0-debug`, 0 permissions.
+- System locale switched to `ar-EG` for RTL tests, then back to `en-US`; app data
+  retained. The debug APK under test is the Phase 20/21 artifact (82,876 bytes,
+  SHA-256 `39febef4c10f6fd82ca8b74273319e9e1d198c22206c7af68958b9bf43403480`).
+
+### Regression matrix
+
+| # | Scenario | Result | Direct evidence |
+| --- | --- | --- | --- |
+| 1 | Arabic file list, long filename, Arabic size/date | PASS | `p21_ar_اسم_طويل_جدًا_...txt` row visible; `50 B`; Arabic date `٠٩/١٢/٢٠٢٦` |
+| 2 | Open/edit/autosave small UTF-8 file | PASS | `p21_ar.txt` `E21` appended; 126 bytes; Arabic/English/emoji intact |
+| 3 | Save immediately on back | PASS | `p21_empty.txt` contained `BACK123` (7 bytes) after immediate back |
+| 4 | Share text through chooser/SMS | PASS | SMS contained the exact mixed text; source file SHA-256 unchanged (`a370be17…`) |
+| 5 | `ACTION_VIEW` small file | PASS | `EditorActivity` title `p21_ar.txt`, correct content |
+| 6 | `ACTION_VIEW` 657 KB paged file | PASS | `p21_bidi_paged.txt` opened at page 1 of 30; bidirectional content rendered |
+| 7 | `ACTION_VIEW` missing/invalid URI | PASS | Returned to `MainActivity`; no crash |
+| 8 | `ACTION_SEND` Arabic/emoji text | PASS | DocumentsUI created `p21_send.txt` with `SEND_p21_عربي_🚀` (22 bytes) |
+| 9 | Read-only >5 MB | PASS | `over5m.txt · قراءة فقط`; first-5-MB notice; page 1 of 320; editor not editable |
+| 10 | Exact 5 MB boundary | PASS | 5,242,880 → 5,242,882 bytes after `B5`; original bytes restored after marker removal |
+| 11 | Long-line page boundaries | PASS | 40,011 chars = 16,384 + 16,384 + 7,243; concatenation matched original |
+| 12 | Edit page 1 then page 2 and save | PASS | `P1` at 350 and `P2` at 16,386; 40,015 bytes matched the expected merged string |
+| 13 | Bidirectional file page navigation | PASS | SHA-256 `36502c7d…` unchanged after next/previous/exit |
+| 14 | Rename and delete with confirmation | PASS | `p21_clip.txt` → `p21_clip.txt_rn.txt`; cancel preserved file; confirm deleted it |
+| 15 | Duplicate filename | PASS | Creating `p21_Small` beside `p21_small.txt` produced `p21_Small (1).txt` (0 bytes) |
+| 16 | Empty file | PASS | Empty editor opened without crash; `BACK123` then saved |
+| 17 | Light/dark/system theme | PASS | Light background `(250,250,250)`; dark `(48,48,48)`; theme values 0/1/2; `cmd uimode night` tested |
+| 18 | Font size and monospace | PASS | 10/14/16/32 sp persisted and reset to 16; `monospace=true` survived force-stop |
+| 19 | Filename/content search | PASS | `English` matched `p21_bidi_paged.txt` content with Arabic snippet; `longline` matched the long-line file name |
+| 20 | Arabic RTL layout | PASS | Toolbar mirrored (More at left; Search/New at right); right-aligned title/text; Arabic page labels |
+| 21 | Clipboard copy/paste | NOT TESTED | Selection toolbar appeared with select-all/cut/copy/paste/share; a complete copy-paste round-trip was not proven through ADB. No app verdict is drawn |
+| 22 | TalkBack/accessibility | BLOCKED | TalkBack is not installed; static labels exist in both locales; no formal screen-reader or contrast test |
+| 23 | Physical device/API 21/signing | BLOCKED | No physical device or API 21 AVD; release APK/AAB are unsigned |
+
+### Save/lifecycle and large-file details
+
+- Autosave after 2 seconds and synchronous save on back both produced the exact
+  expected file bytes.
+- Force-stop/relaunch preserved `p21_longline.txt` page 1 with the `P1` marker
+  at character 350; page 2 held `P2` at character 16,386; final save matched
+  the concatenated full text.
+- Navigation across the 480,333-character bidirectional file (30 pages) did not
+  mutate the file; one later exact-5-MB navigation attempt in Phase 20 showed a
+  transient +2-byte/duplicate-marker anomaly, but the repeated Phase 21 runs and
+  the current file comparisons were stable. Treat the old anomaly as resolved for
+  the available verification rather than as a proven fixed bug.
+- No `com.txtme.app` crash or ANR entry was found in logcat during Phase 21.
+  Emulator-level System UI ANRs after TCG reboot are separate system processes,
+  not the app.
+- The clipboard experiment accidentally emptied `p21_small.txt`; the original
+  fixture was restored from the local copy and no user data was involved.
+
+### Artifacts and validation
+
+| Item | Value |
+| --- | --- |
+| JVM tests | 76/76, 0 failures, 0 errors |
+| Lint | 0 errors, 15 warnings |
+| Debug APK | 82,876 bytes, SHA-256 `39febef4c10f6fd82ca8b74273319e9e1d198c22206c7af68958b9bf43403480` |
+| Unsigned release APK | 38,816 bytes, SHA-256 `a03f551440e218c5d4483bfee3e1b0bb058395443c4ad4261339ef89736865a7` |
+| Unsigned AAB | 55,799 bytes, SHA-256 `c5e7858f5b982be5d3c270857d42ac9006dce66e3cf4a0f2d184cdb4a60d3408` |
+| Permissions | 0 |
+
+### Verdict
+
+Phase 21 is **COMPLETE for the available emulator verification**, not a claim of
+full personal-use or Play readiness. Before release, the owner must run the
+remaining checks on a physical device and API 21, verify TalkBack/contrast,
+confirm clipboard behavior with a real IME, and sign the release artifacts.
+
+The prior blockers remain:
+
+- **Signing:** no keystore/signing config; APK and AAB are unsigned.
+- **Physical device/API 21:** not available in this environment.
+- **Accessibility:** TalkBack not installed; no formal accessibility audit.
+- **Store materials/privacy policy/Data Safety:** owner action required.
