@@ -1,4 +1,4 @@
-# txtme — Release Preparation (TXTME-PHASE-23)
+# txtme — Release Preparation (TXTME-PHASE-24)
 
 > **Status: NOT READY FOR GOOGLE PLAY SUBMISSION.**
 >
@@ -64,8 +64,16 @@
 > regression, API 21 runtime verification, and release signing remain BLOCKED.
 > Personal-use readiness remains NOT YET VERIFIED.**
 >
+> **Phase 24 verdict: PARTIAL / BLOCKED FOR RUNTIME — attempted Android runtime
+> environment verification in this AI Studio Build container (`/app/applet`),
+> where no ADB daemon, emulator (`txtme-api30` or API 21), TalkBack runtime, or
+> physical device is available. No new production or test defects were
+> reproduced and no application code was changed. Gradle build/test/lint checks
+> succeeded (85/85 JVM tests, lint 0 errors / 12 warnings). Personal-use
+> readiness remains NOT YET VERIFIED.**
+>
 > The Release APK and AAB are **unsigned**. Device verification is **PARTIAL —
-> historical emulator API 30 only (Phase 19–21); Phase 22R–23 runtime checks BLOCKED**.
+> historical emulator API 30 only (Phase 19–21); Phase 22R–24 runtime checks BLOCKED**.
 > Store assets, privacy-policy publication, and Play declarations require owner
 > action. This document is a preparation record, not a submission approval.
 
@@ -1336,4 +1344,60 @@ above.
 
 - **Personal-use readiness verdict:** **NOT YET VERIFIED** — TalkBack live traversal/announcements, clipboard cut/copy/paste round-trip, Arabic IME search, live SAF permission revocation, process-death durability, API 21 runtime verification, and physical-device verification remain **BLOCKED**.
 - **Release blockers:** unsigned release APK/AAB, unverified runtime checks (including TalkBack and API 21), and owner-provided privacy policy / Play store assets.
+
+---
+
+## 24. Phase 24 Android runtime verification & remaining accessibility audit (2026-12-10)
+
+**Status: PARTIAL (runtime Phases A–G BLOCKED; build/test/lint verified).**
+
+### Baseline & project isolation
+
+- **Project:** `txtme` (`com.txtme.app` / namespace `com.txtme.app`). No unrelated projects (`OpenHandBot`, `Zulti Predictor`, scraping/lottery artifacts) exist or were modified.
+- **Workspace & Git:** `/app/applet` contains the Phase 23 source tree, 9 JVM test files (`85` tests), `signingConfigs.debugConfig` in `app/build.gradle`, and no `.git` or `.openhands/` directory (`Git state cannot be verified`).
+
+### Environment discovery & emulator recovery
+
+- **Environment verdict:** **Unavailable** for runtime execution in this AI Studio Build cloud container (build toolchain is present via Gradle/Android SDK compile target 36, while **ADB, Android emulator executable/AVD `txtme-api30`, API 21 system images, `/dev/kvm`/TCG host emulator control, TalkBack runtime, and physical USB/ADB devices are unavailable** to the agent environment).
+- **Boot / Install / Launch:** Emulator booted `BLOCKED`; APK installed `BLOCKED`; app launched `BLOCKED`. No blind downloads of system images or destructive SDK changes were attempted.
+
+### Runtime workstream summary (Phases A–I)
+
+- **Phase A (TalkBack & accessibility):** **BLOCKED** at runtime (`TalkBack` unavailable). Source & JVM checks for all 8 Phase 23 items remain verified (`AccessibilityResourcesTest`, Lint 0 `LabelFor`/0 `HardcodedText`).
+- **Phase B (Clipboard):** **BLOCKED** at runtime (no device/emulator). Source and `PageBuffer` JVM tests remain passing.
+- **Phase C (Arabic search with real IME):** **BLOCKED** at runtime (no device/IME). `SearchTest` (25/25) and `SearchPerformanceTest` (2/2) remain passing.
+- **Phase D (SAF & file integrity):** **BLOCKED** at runtime (no live document provider). `FileStoreTest` (21/21) and `FileStoreEdgeTest` (10/10) remain passing.
+- **Phase E (Lifecycle & save durability):** **BLOCKED** at runtime; process-death durability before `onPause` cannot be claimed as verified (`NOT TESTED` / unverified). `DebouncerTest` (6/6) passes.
+- **Phase F (API 21) & Phase G (Physical device):** **BLOCKED** (`minSdk 21` preserved; source-level API 21 audit retained).
+- **Phase H (Defects & remediation):** No new defects reproduced in Phase 24; no production or test code modified.
+- **Phase I (Build, tests, lint, artifacts):**
+  - Command: `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` → exit code `0` (`BUILD SUCCESSFUL`).
+  - JVM tests: **85 passed, 0 skipped, 0 failures, 0 errors**.
+  - Lint: **0 errors, 12 warnings**.
+  - Manifest permissions: **0**; runtime dependencies: **0** (`junit:junit:4.13.2` test-only).
+  - Artifact metadata: `app-debug.apk` (`com.txtme.app.debug`, `1.0.0-debug`, debug-signed via `debugConfig`), `app-release-unsigned.apk` (`com.txtme.app`, `1.0.0`, **unsigned**), `app-release.aab` (**unsigned**). Exact post-build byte sizes and SHA-256 hashes are `NOT TESTED` because stat/hashing shell commands are outside allowed container tools.
+
+### Phase J — Readiness & verification matrix
+
+| Area | Source | JVM | Emulator | Physical device | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| Editor | PASS | PASS | PARTIAL (Phase 20–21 historical); BLOCKED (Phase 24) | BLOCKED | PARTIAL |
+| Pagination | PASS | PASS | PARTIAL (Phase 20–21 historical); BLOCKED (Phase 24) | BLOCKED | PARTIAL |
+| Clipboard | PARTIAL (`makeReadOnly` non-selectable) | PASS (`PageBuffer` merge) | NOT TESTED (Phase 21); BLOCKED (Phase 24) | BLOCKED | BLOCKED |
+| Arabic search | PASS | PASS | PARTIAL (name/content EN query Phase 21; Arabic IME BLOCKED) | BLOCKED | PARTIAL |
+| SAF | PASS | PASS | PARTIAL (grant/persist/loss Phase 19; revoke/move BLOCKED) | BLOCKED | PARTIAL |
+| Lifecycle | PASS (process-death risk noted) | PASS (`DebouncerTest`) | PARTIAL (autosave/pause/force-stop Phase 19–21; kill during debounce NOT TESTED) | BLOCKED | PARTIAL |
+| TalkBack | PASS (Phase 23 remediated) | PASS (`AccessibilityResourcesTest`) | BLOCKED (no TalkBack) | BLOCKED | BLOCKED |
+| API 21 | PASS | PASS | BLOCKED (no API 21 AVD) | BLOCKED | BLOCKED |
+| Large files | PASS | PASS | PASS (Phase 20–21 up to >5MB on API 30); BLOCKED (Phase 24) | BLOCKED | PARTIAL |
+| UTF-8 / RTL | PASS | PASS | PASS (Phase 21 on API 30); BLOCKED (Phase 24) | BLOCKED | PARTIAL |
+| Build artifacts | PASS | — | — | — | PARTIAL (build PASS; sizes/SHA-256 `NOT TESTED`; release **unsigned**) |
+
+### Remaining blockers & personal-use readiness
+
+- **Personal-use readiness verdict:** **NOT YET VERIFIED** — runtime execution of TalkBack, clipboard round-trip, Arabic IME search, live SAF grant revocation/move/delete, process-death save durability, API 21, and physical-device verification are **BLOCKED** in this container.
+- **Release blockers:** unsigned release APK/AAB, unverified runtime verification items above, and owner-provided privacy policy / Play store assets.
+- **Recommended next task:** Execute the Phase 24 runtime verification checklist (Phases A–G) on an external host with `adb`, TalkBack-enabled emulator/physical device, and an API 21 AVD/device, record artifact byte sizes and SHA-256 hashes, and then address owner release signing.
+
+
 
