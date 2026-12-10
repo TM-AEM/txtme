@@ -49,8 +49,10 @@ public class MainActivity extends Activity {
     private static final int REQ_CREATE = 2;
     private static final long SEARCH_DEBOUNCE_MS = 250L;
     private static final String STATE_INTENT_HANDLED = "intent_handled";
+    private static final String STATE_DRAFT_PROMPT_SHOWN = "draft_prompt_shown";
 
     private FileStore store;
+    private FileStore.DraftStore draftStore;
     private Prefs prefs;
     private Uri treeUri;
     private String currentQuery;
@@ -71,6 +73,8 @@ public class MainActivity extends Activity {
     private Object backCallback;
     private String pendingSharedText;
     private boolean intentHandled;
+    private boolean draftPromptShown;
+    private boolean resumed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -80,6 +84,7 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
 
         store = new FileStore(this);
+        draftStore = store.draftStore();
         list = findViewById(R.id.list);
         empty = findViewById(R.id.empty);
         emptyText = findViewById(R.id.emptyText);
@@ -146,12 +151,16 @@ public class MainActivity extends Activity {
         }
         if (savedInstanceState != null) {
             intentHandled = savedInstanceState.getBoolean(STATE_INTENT_HANDLED, false);
+            draftPromptShown = savedInstanceState.getBoolean(STATE_DRAFT_PROMPT_SHOWN, false);
         }
 
         boolean handledNow = false;
         if (!intentHandled) {
             handledNow = handleIntent(getIntent());
             intentHandled = handledNow;
+        }
+        if (handledNow || pendingSharedText != null) {
+            draftPromptShown = true;
         }
         refresh();
         if (!handledNow && pendingSharedText != null && treeUri != null) {
@@ -165,6 +174,7 @@ public class MainActivity extends Activity {
         setIntent(intent);
         if (handleIntent(intent)) {
             intentHandled = true;
+            draftPromptShown = true;
         }
     }
 
@@ -175,7 +185,15 @@ public class MainActivity extends Activity {
             recreate();
             return;
         }
+        resumed = true;
         refresh();
+        checkPendingDraftsAsync();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        resumed = false;
     }
 
     private void applyTheme() {
@@ -256,6 +274,64 @@ public class MainActivity extends Activity {
         } catch (RuntimeException ignored) {
             // Executor already shut down; nothing to load.
         }
+    }
+
+    private void checkPendingDraftsAsync() {
+        if (draftPromptShown || draftStore == null
+                || loadExecutor == null || loadExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            loadExecutor.execute(() -> {
+                List<FileStore.Draft> drafts = draftStore.listDrafts();
+                FileStore.Draft candidate = null;
+                for (FileStore.Draft draft : drafts) {
+                    Uri docUri = Uri.parse(draft.uri);
+                    try {
+                        FileStore.Content current = store.readLimited(
+                                docUri, FileStore.MAX_EDITABLE_BYTES);
+                        if (current != null && !current.truncated
+                                && current.text.equals(draft.text)) {
+                            draftStore.deleteDraftIfTextMatches(draft.uri, current.text);
+                            continue;
+                        }
+                    } catch (Exception ignored) {
+                        // Source may be unavailable; still offer recovery via EditorActivity.
+                    }
+                    candidate = draft;
+                    break;
+                }
+                if (candidate == null) {
+                    return;
+                }
+                final FileStore.Draft pending = candidate;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || !resumed || draftPromptShown) {
+                        return;
+                    }
+                    draftPromptShown = true;
+                    new AlertDialog.Builder(this)
+                            .setTitle(R.string.draft_recover_title)
+                            .setMessage(getString(R.string.draft_main_message, draftLabel(pending)))
+                            .setPositiveButton(R.string.open,
+                                    (d, w) -> openUri(Uri.parse(pending.uri)))
+                            .setNegativeButton(R.string.later, null)
+                            .show();
+                });
+            });
+        } catch (RuntimeException ignored) {
+            // Executor already shut down.
+        }
+    }
+
+    private String draftLabel(FileStore.Draft draft) {
+        if (draft.displayName != null && !draft.displayName.trim().isEmpty()) {
+            return draft.displayName;
+        }
+        String segment = Uri.parse(draft.uri).getLastPathSegment();
+        return segment == null || segment.trim().isEmpty()
+                ? getString(R.string.untitled)
+                : segment;
     }
 
     private void showEmpty(String text, boolean showPick) {
@@ -768,6 +844,7 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_INTENT_HANDLED, intentHandled);
+        outState.putBoolean(STATE_DRAFT_PROMPT_SHOWN, draftPromptShown);
     }
 
     @Override

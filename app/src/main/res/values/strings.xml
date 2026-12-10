@@ -59,4 +59,18 @@
     <string name="rename_failed">Could not rename</string>
     <string name="delete_failed">Could not delete</string>
     <string name="done">Done</string>
+    <string name="open">Open</string>
+    <string name="later">Later</string>
+    <string name="draft_recover_title">Unsaved changes</string>
+    <string name="draft_recover_message">An unsaved draft for \"%1$s\" was found. Restore your edits?</string>
+    <string name="draft_conflict_message">\"%1$s\" was modified outside txtme after your unsaved draft was saved. Choose which version to use:</string>
+    <string name="draft_unavailable_message">The original file \"%1$s\" is unavailable, but an unsaved draft was recovered.</string>
+    <string name="draft_restore">Restore</string>
+    <string name="draft_discard">Discard</string>
+    <string name="draft_use">Use draft</string>
+    <string name="draft_save_copy">Save copy</string>
+    <string name="draft_view">View draft</string>
+    <string name="draft_restored">Draft restored</string>
+    <string name="draft_source_unavailable">Original file unavailable · Recovered draft</string>
+    <string name="draft_main_message">Unsaved edits were found for \"%1$s\". Open to recover?</string>
 </resources>

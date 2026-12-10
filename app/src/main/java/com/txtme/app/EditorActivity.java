@@ -1,6 +1,7 @@
 package com.txtme.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -21,6 +22,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayDeque;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -31,12 +33,15 @@ public class EditorActivity extends Activity {
     static final String SHARE_MIME_TYPE = "text/plain";
     static final int MAX_SHARE_TEXT_CHARS = 100_000;
     static final long AUTOSAVE_DELAY_MS = 2000L;
+    static final long DRAFT_DELAY_MS = 400L;
     static final int LARGE_PAGE_CHARS = 16 * 1024;
     static final int LARGE_PAGE_THRESHOLD_CHARS = 256 * 1024;
     static final int LONG_LINE_THRESHOLD_CHARS = 16 * 1024;
     private static final long SAVED_HIDE_DELAY_MS = 1500L;
+    private static final int REQ_SAVE_COPY = 3;
 
     private FileStore store;
+    private FileStore.DraftStore draftStore;
     private Prefs prefs;
     private EditText editor;
     private TextView title;
@@ -49,6 +54,7 @@ public class EditorActivity extends Activity {
 
     private Uri uri;
     private boolean readOnly;
+    private boolean sourceUnavailable;
     private boolean dirty;
     private boolean loading;
     private boolean darkTheme;
@@ -59,13 +65,22 @@ public class EditorActivity extends Activity {
     private final PageBuffer pageBuffer = new PageBuffer();
     private int editRevision;
     private String lastSavedText = "";
+    private String baseTextSha256 = "";
+    private long baseModified = -1L;
+    private long baseSize = -1L;
+    private String currentDisplayName = "";
+    private String pendingCopyText;
+    private FileStore.Draft activeUnavailableDraft;
     private Handler handler;
     private Runnable hideStatusRunnable;
     private Debouncer debouncer;
+    private Debouncer draftDebouncer;
 
     private final Object writeLock = new Object();
     private volatile int writeGeneration;
     private ExecutorService writeExecutor;
+    private ExecutorService draftExecutor;
+    private DraftCoordinator draftCoordinator;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,6 +90,7 @@ public class EditorActivity extends Activity {
         setContentView(R.layout.activity_editor);
 
         store = new FileStore(this);
+        draftStore = store.draftStore();
         editor = findViewById(R.id.editor);
         title = findViewById(R.id.title);
         status = findViewById(R.id.status);
@@ -91,6 +107,10 @@ public class EditorActivity extends Activity {
             finish();
             return;
         }
+        Object retained = getLastNonConfigurationInstance();
+        if (retained instanceof String) {
+            pendingCopyText = (String) retained;
+        }
 
         handler = new Handler(Looper.getMainLooper());
         hideStatusRunnable = () -> {
@@ -98,7 +118,7 @@ public class EditorActivity extends Activity {
                 status.setVisibility(View.GONE);
             }
         };
-        debouncer = new Debouncer(new Debouncer.Scheduler() {
+        Debouncer.Scheduler mainScheduler = new Debouncer.Scheduler() {
             @Override
             public void postDelayed(Runnable action, long delayMillis) {
                 handler.postDelayed(action, delayMillis);
@@ -108,8 +128,16 @@ public class EditorActivity extends Activity {
             public void removeCallbacks(Runnable action) {
                 handler.removeCallbacks(action);
             }
-        }, AUTOSAVE_DELAY_MS, this::saveLatest);
+        };
+        debouncer = new Debouncer(mainScheduler, AUTOSAVE_DELAY_MS, this::saveLatest);
+        draftDebouncer = new Debouncer(mainScheduler, DRAFT_DELAY_MS, this::persistDraftAsync);
         writeExecutor = Executors.newSingleThreadExecutor();
+        draftExecutor = Executors.newSingleThreadExecutor();
+        draftCoordinator = new DraftCoordinator(draftStore, command -> {
+            if (draftExecutor != null && !draftExecutor.isShutdown()) {
+                draftExecutor.execute(command);
+            }
+        });
 
         findViewById(R.id.btnBack).setOnClickListener(v -> finish());
         findViewById(R.id.btnShare).setOnClickListener(v -> share());
@@ -127,7 +155,8 @@ public class EditorActivity extends Activity {
         btnPagePrev.setOnClickListener(v -> movePage(-1));
         btnPageNext.setOnClickListener(v -> movePage(1));
 
-        title.setText(displayName(uri));
+        currentDisplayName = displayName(uri);
+        title.setText(currentDisplayName);
         applyEditorStyle();
         setupAutosave();
         load();
@@ -167,6 +196,7 @@ public class EditorActivity extends Activity {
                 }
                 dirty = true;
                 editRevision++;
+                draftDebouncer.schedule();
                 debouncer.schedule();
             }
         });
@@ -177,7 +207,9 @@ public class EditorActivity extends Activity {
         editor.setEnabled(false);
         showMessage(R.string.loading);
         new Thread(() -> {
+            FileStore.Draft existingDraft = draftStore.loadDraft(source.toString());
             long size = store.sizeOf(source);
+            long modified = store.lastModifiedOf(source);
             FileStore.Content content = null;
             boolean ok = true;
             try {
@@ -187,6 +219,16 @@ public class EditorActivity extends Activity {
             }
             final boolean success = ok;
             final FileStore.Content loaded = content;
+            final FileStore.RecoveryEvaluation evaluation = FileStore.DraftStore.evaluateRecovery(
+                    existingDraft,
+                    success && loaded != null ? loaded.text : null,
+                    modified,
+                    success,
+                    success && loaded != null && loaded.truncated);
+            if (evaluation.action == FileStore.RecoveryAction.ALREADY_SYNCED
+                    && loaded != null && !loaded.truncated) {
+                draftStore.deleteDraftIfTextMatches(source.toString(), loaded.text);
+            }
             final boolean oversized = success && exceedsEditableLimit(size, loaded.truncated);
             final boolean needsPaging = success
                     && usesPagedEditor(loaded.text.length(), longestLineLength(loaded.text));
@@ -195,36 +237,166 @@ public class EditorActivity extends Activity {
                     return;
                 }
                 if (!success) {
+                    if (evaluation.action == FileStore.RecoveryAction.SOURCE_UNAVAILABLE
+                            && evaluation.draft != null) {
+                        activeUnavailableDraft = evaluation.draft;
+                        loading = false;
+                        hideStatus();
+                        if (pendingCopyText == null) {
+                            showUnavailableSourceDialog(evaluation.draft);
+                        }
+                        return;
+                    }
                     toast(R.string.open_failed);
                     finish();
                     return;
                 }
-                loading = true;
-                paged = needsPaging;
-                if (paged) {
-                    pageBuffer.open(loaded.text);
-                    lastSavedText = "";
-                    editor.setText(pageBuffer.currentSlice());
-                } else {
-                    lastSavedText = loaded.text;
-                    editor.setText(loaded.text);
-                }
-                editor.setSelection(editor.getText().length());
-                loading = false;
-                editor.setEnabled(true);
-                hideStatus();
-                updatePageBar();
-                if (oversized) {
-                    readOnly = true;
-                    makeReadOnly();
-                    showMessage(loaded.truncated
-                            ? R.string.large_file_preview
-                            : R.string.large_file_read_only);
-                } else if (readOnly) {
-                    makeReadOnly();
+                baseSize = size;
+                baseModified = modified;
+                baseTextSha256 = FileStore.sha256Hex(loaded.text);
+                applyLoadedDocument(loaded.text, needsPaging, oversized, loaded.truncated);
+                if (evaluation.action == FileStore.RecoveryAction.RESTORE_CLEAN
+                        && evaluation.draft != null) {
+                    showCleanRestoreDialog(evaluation.draft, loaded.text, oversized);
+                } else if (evaluation.action == FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED
+                        && evaluation.draft != null) {
+                    showConflictDialog(evaluation.draft, loaded.text, oversized);
                 }
             });
         }).start();
+    }
+
+    private void applyLoadedDocument(
+            String text, boolean needsPaging, boolean oversized, boolean truncated) {
+        loading = true;
+        paged = needsPaging;
+        if (paged) {
+            pageBuffer.open(text);
+            lastSavedText = "";
+            editor.setText(pageBuffer.currentSlice());
+        } else {
+            lastSavedText = text;
+            editor.setText(text);
+        }
+        editor.setSelection(editor.getText().length());
+        loading = false;
+        editor.setEnabled(true);
+        hideStatus();
+        updatePageBar();
+        if (oversized) {
+            readOnly = true;
+            makeReadOnly();
+            showMessage(truncated
+                    ? R.string.large_file_preview
+                    : R.string.large_file_read_only);
+        } else if (readOnly) {
+            makeReadOnly();
+        }
+    }
+
+    private void showCleanRestoreDialog(
+            FileStore.Draft draft, String baseFileText, boolean oversized) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.draft_recover_title)
+                .setMessage(getString(R.string.draft_recover_message, currentDisplayName))
+                .setNegativeButton(R.string.draft_discard, (d, w) -> deleteDraftAsync(uri));
+        if (!oversized && !readOnly) {
+            builder.setPositiveButton(R.string.draft_restore,
+                    (d, w) -> restoreDraftIntoEditor(draft.text, baseFileText));
+        } else {
+            builder.setPositiveButton(R.string.draft_save_copy,
+                    (d, w) -> startSaveCopy(draft.text, draft.displayName));
+        }
+        builder.show();
+    }
+
+    private void showConflictDialog(
+            FileStore.Draft draft, String baseFileText, boolean oversized) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.draft_recover_title)
+                .setMessage(getString(R.string.draft_conflict_message, currentDisplayName))
+                .setNeutralButton(R.string.draft_save_copy,
+                        (d, w) -> startSaveCopy(draft.text, draft.displayName))
+                .setNegativeButton(R.string.draft_discard, (d, w) -> deleteDraftAsync(uri));
+        if (!oversized && !readOnly) {
+            builder.setPositiveButton(R.string.draft_use,
+                    (d, w) -> restoreDraftIntoEditor(draft.text, baseFileText));
+        }
+        builder.show();
+    }
+
+    private void showUnavailableSourceDialog(FileStore.Draft draft) {
+        String label = draft.displayName.isEmpty() ? currentDisplayName : draft.displayName;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.draft_recover_title)
+                .setMessage(getString(R.string.draft_unavailable_message, label))
+                .setPositiveButton(R.string.draft_save_copy,
+                        (d, w) -> startSaveCopy(draft.text, label))
+                .setNeutralButton(R.string.draft_view, (d, w) -> openRecoveredReadOnly(draft))
+                .setNegativeButton(R.string.draft_discard, (d, w) -> {
+                    deleteDraftAsync(uri);
+                    finish();
+                })
+                .setOnCancelListener(d -> finish())
+                .show();
+    }
+
+    private void restoreDraftIntoEditor(String draftText, String baseFileText) {
+        loading = true;
+        paged = usesPagedEditor(draftText.length(), longestLineLength(draftText));
+        if (paged) {
+            pageBuffer.open(draftText);
+            lastSavedText = "";
+            editor.setText(pageBuffer.currentSlice());
+        } else {
+            lastSavedText = baseFileText == null ? "" : baseFileText;
+            editor.setText(draftText);
+        }
+        editor.setSelection(editor.getText().length());
+        loading = false;
+        editor.setEnabled(true);
+        updatePageBar();
+        dirty = true;
+        editRevision++;
+        showMessage(R.string.draft_restored);
+        debouncer.schedule();
+    }
+
+    private void openRecoveredReadOnly(FileStore.Draft draft) {
+        sourceUnavailable = true;
+        readOnly = true;
+        loading = true;
+        paged = usesPagedEditor(draft.text.length(), longestLineLength(draft.text));
+        if (paged) {
+            pageBuffer.open(draft.text);
+            editor.setText(pageBuffer.currentSlice());
+        } else {
+            editor.setText(draft.text);
+        }
+        editor.setSelection(0);
+        loading = false;
+        editor.setEnabled(true);
+        updatePageBar();
+        makeReadOnly();
+        showMessage(R.string.draft_source_unavailable);
+    }
+
+    private void startSaveCopy(String text, String suggestedName) {
+        pendingCopyText = text;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(SHARE_MIME_TYPE);
+        intent.putExtra(Intent.EXTRA_TITLE,
+                suggestedName == null || suggestedName.trim().isEmpty() ? "note.txt" : suggestedName);
+        try {
+            startActivityForResult(intent, REQ_SAVE_COPY);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            pendingCopyText = null;
+            toast(R.string.create_failed);
+            if (activeUnavailableDraft != null && !sourceUnavailable) {
+                openRecoveredReadOnly(activeUnavailableDraft);
+            }
+        }
     }
 
     static boolean exceedsEditableLimit(long size, boolean truncated) {
@@ -293,6 +465,9 @@ public class EditorActivity extends Activity {
         editor.setSelection(0);
         loading = false;
         updatePageBar();
+        if (dirty && !readOnly && draftDebouncer != null) {
+            draftDebouncer.schedule();
+        }
     }
 
     private void flushPage() {
@@ -322,7 +497,13 @@ public class EditorActivity extends Activity {
         editor.setKeyListener(null);
         editor.setFocusable(false);
         editor.setCursorVisible(false);
-        title.setText(displayName(uri) + " \u00B7 " + getString(R.string.read_only));
+        String label = sourceUnavailable && activeUnavailableDraft != null
+                && !activeUnavailableDraft.displayName.isEmpty()
+                ? activeUnavailableDraft.displayName
+                : (sourceUnavailable && !currentDisplayName.isEmpty()
+                ? currentDisplayName
+                : displayName(uri));
+        title.setText(label + " \u00B7 " + getString(R.string.read_only));
     }
 
     private void saveLatest() {
@@ -333,6 +514,7 @@ public class EditorActivity extends Activity {
         if (paged) {
             flushPage();
             if (!dirty) {
+                deleteDraftIfMatchesAsync(uri, pageBuffer.fullText);
                 showSaved();
                 return;
             }
@@ -340,7 +522,10 @@ public class EditorActivity extends Activity {
         } else {
             text = editor.getText().toString();
             if (text.equals(lastSavedText)) {
-                dirty = false;
+                if (dirty) {
+                    dirty = false;
+                    deleteDraftAsync(uri);
+                }
                 showSaved();
                 return;
             }
@@ -372,6 +557,8 @@ public class EditorActivity extends Activity {
                     }
                     if (saved) {
                         syncSaveFailureNotified = false;
+                        baseTextSha256 = FileStore.sha256Hex(text);
+                        deleteDraftIfMatchesAsync(uri, text);
                         if (paged) {
                             if (revision == editRevision) {
                                 dirty = false;
@@ -404,7 +591,10 @@ public class EditorActivity extends Activity {
         if (debouncer != null) {
             debouncer.cancel();
         }
-        if (readOnly || uri == null) {
+        if (draftDebouncer != null) {
+            draftDebouncer.cancel();
+        }
+        if (readOnly || sourceUnavailable || uri == null) {
             return;
         }
         if (paged) {
@@ -416,8 +606,12 @@ public class EditorActivity extends Activity {
         final String text = paged ? pageBuffer.fullText : editor.getText().toString();
         if (!paged && text.equals(lastSavedText)) {
             dirty = false;
+            if (draftCoordinator != null) {
+                draftCoordinator.deleteSync(uri.toString());
+            }
             return;
         }
+        persistDraftAsync();
         ++writeGeneration;
         synchronized (writeLock) {
             try {
@@ -425,20 +619,73 @@ public class EditorActivity extends Activity {
                 if (!paged) {
                     lastSavedText = text;
                 }
+                baseTextSha256 = FileStore.sha256Hex(text);
                 dirty = false;
                 savedInBackground = true;
                 saveFailedInBackground = false;
                 syncSaveFailureNotified = false;
+                if (draftCoordinator != null) {
+                    draftCoordinator.onSyncSaveSuccess(uri.toString(), text);
+                }
             } catch (Exception e) {
                 dirty = true;
                 savedInBackground = false;
                 saveFailedInBackground = true;
+                if (draftCoordinator != null) {
+                    draftCoordinator.onSyncSaveFailure(buildDraft(uri, text));
+                }
                 if (!syncSaveFailureNotified) {
                     syncSaveFailureNotified = true;
                     toast(R.string.save_failed);
                 }
             }
         }
+    }
+
+    private FileStore.Draft buildDraft(Uri target, String text) {
+        return new FileStore.Draft(
+                target.toString(),
+                currentDisplayName,
+                baseTextSha256,
+                baseModified,
+                baseSize,
+                System.currentTimeMillis(),
+                text);
+    }
+
+    private void persistDraftAsync() {
+        if (loading || readOnly || sourceUnavailable || uri == null || draftCoordinator == null) {
+            return;
+        }
+        if (draftDebouncer != null) {
+            draftDebouncer.cancel();
+        }
+        if (paged) {
+            flushPage();
+        }
+        final String text = paged ? pageBuffer.fullText : editor.getText().toString();
+        if (!dirty) {
+            return;
+        }
+        if (!paged && text.equals(lastSavedText)) {
+            deleteDraftAsync(uri);
+            return;
+        }
+        draftCoordinator.saveAsync(buildDraft(uri, text));
+    }
+
+    private void deleteDraftAsync(final Uri target) {
+        if (target == null || draftCoordinator == null) {
+            return;
+        }
+        draftCoordinator.deleteAsync(target.toString());
+    }
+
+    private void deleteDraftIfMatchesAsync(final Uri target, final String savedText) {
+        if (target == null || draftCoordinator == null) {
+            return;
+        }
+        draftCoordinator.deleteIfMatchesAsync(target.toString(), savedText);
     }
 
     private void showSaving() {
@@ -493,7 +740,7 @@ public class EditorActivity extends Activity {
         if (canShareTextInline(text.length())) {
             intent.putExtra(Intent.EXTRA_TEXT, text);
         }
-        if (uri != null) {
+        if (uri != null && !sourceUnavailable) {
             intent.putExtra(Intent.EXTRA_STREAM, uri);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         }
@@ -564,6 +811,58 @@ public class EditorActivity extends Activity {
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SAVE_COPY) {
+            final String copyText = pendingCopyText;
+            pendingCopyText = null;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null || copyText == null) {
+                if (activeUnavailableDraft != null && !sourceUnavailable) {
+                    openRecoveredReadOnly(activeUnavailableDraft);
+                }
+                return;
+            }
+            final Uri targetUri = data.getData();
+            final Uri oldUri = uri;
+            writeExecutor.execute(() -> {
+                boolean ok = false;
+                try {
+                    store.write(targetUri, copyText);
+                    ok = true;
+                } catch (Exception ignored) {
+                    // Reported below; retain original draft.
+                }
+                final boolean success = ok;
+                if (success && oldUri != null && draftStore != null) {
+                    draftStore.deleteDraft(oldUri.toString());
+                }
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (!success) {
+                        toast(R.string.save_failed);
+                        if (activeUnavailableDraft != null && !sourceUnavailable) {
+                            openRecoveredReadOnly(activeUnavailableDraft);
+                        }
+                        return;
+                    }
+                    dirty = false;
+                    Intent openNew = new Intent(this, EditorActivity.class);
+                    openNew.setData(targetUri);
+                    startActivity(openNew);
+                    finish();
+                });
+            });
+        }
+    }
+
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        return pendingCopyText;
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         saveSyncOnPause();
@@ -574,12 +873,18 @@ public class EditorActivity extends Activity {
         if (debouncer != null) {
             debouncer.cancel();
         }
+        if (draftDebouncer != null) {
+            draftDebouncer.cancel();
+        }
         saveSyncOnPause();
         if (handler != null) {
             handler.removeCallbacks(hideStatusRunnable);
         }
         if (writeExecutor != null) {
             writeExecutor.shutdown();
+        }
+        if (draftExecutor != null) {
+            draftExecutor.shutdown();
         }
         super.onDestroy();
     }
@@ -676,6 +981,125 @@ public class EditorActivity extends Activity {
             pageStart = nextStart;
             pageEnd = pageEndFor(fullText, pageStart);
             return true;
+        }
+    }
+
+    static final class DraftCoordinator {
+        private final FileStore.DraftStore store;
+        private final Executor executor;
+        private final Object guard = new Object();
+        private int generation;
+
+        DraftCoordinator(FileStore.DraftStore store, Executor executor) {
+            this.store = store;
+            this.executor = executor;
+        }
+
+        int nextGeneration() {
+            synchronized (guard) {
+                return ++generation;
+            }
+        }
+
+        void saveAsync(final FileStore.Draft draft) {
+            if (draft == null || draft.uri == null || draft.uri.isEmpty()) {
+                return;
+            }
+            final int gen = nextGeneration();
+            try {
+                executor.execute(() -> writeIfCurrent(gen, draft));
+            } catch (RuntimeException ignored) {
+                // Executor already shut down.
+            }
+        }
+
+        void writeIfCurrent(int gen, FileStore.Draft draft) {
+            if (draft == null || draft.uri == null || draft.uri.isEmpty()) {
+                return;
+            }
+            synchronized (guard) {
+                if (gen != generation) {
+                    return;
+                }
+                try {
+                    store.saveDraft(draft);
+                } catch (Exception ignored) {
+                    // Preserve any existing valid draft if atomic replacement fails.
+                }
+            }
+        }
+
+        void deleteAsync(final String uri) {
+            if (uri == null || uri.isEmpty()) {
+                return;
+            }
+            final int gen = nextGeneration();
+            try {
+                executor.execute(() -> deleteIfCurrent(gen, uri));
+            } catch (RuntimeException ignored) {
+                // Executor already shut down.
+            }
+        }
+
+        void deleteIfCurrent(int gen, String uri) {
+            if (uri == null || uri.isEmpty()) {
+                return;
+            }
+            synchronized (guard) {
+                if (gen != generation) {
+                    return;
+                }
+                store.deleteDraft(uri);
+            }
+        }
+
+        void deleteIfMatchesAsync(final String uri, final String savedText) {
+            if (uri == null || uri.isEmpty()) {
+                return;
+            }
+            try {
+                executor.execute(() -> {
+                    synchronized (guard) {
+                        store.deleteDraftIfTextMatches(uri, savedText);
+                    }
+                });
+            } catch (RuntimeException ignored) {
+                // Executor already shut down.
+            }
+        }
+
+        void deleteSync(String uri) {
+            if (uri == null || uri.isEmpty()) {
+                return;
+            }
+            synchronized (guard) {
+                ++generation;
+                store.deleteDraft(uri);
+            }
+        }
+
+        void onSyncSaveSuccess(String uri, String savedText) {
+            if (uri == null || uri.isEmpty()) {
+                return;
+            }
+            synchronized (guard) {
+                ++generation;
+                store.deleteDraftIfTextMatches(uri, savedText);
+            }
+        }
+
+        void onSyncSaveFailure(FileStore.Draft draft) {
+            if (draft == null || draft.uri == null || draft.uri.isEmpty()) {
+                return;
+            }
+            synchronized (guard) {
+                ++generation;
+                try {
+                    store.saveDraft(draft);
+                } catch (Exception ignored) {
+                    // Preserve any existing valid draft if atomic replacement fails.
+                }
+            }
         }
     }
 }

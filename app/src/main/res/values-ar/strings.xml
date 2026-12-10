@@ -55,4 +55,18 @@
     <string name="rename_failed">تعذّرت إعادة التسمية</string>
     <string name="delete_failed">تعذّر الحذف</string>
     <string name="done">تم</string>
+    <string name="open">فتح</string>
+    <string name="later">لاحقًا</string>
+    <string name="draft_recover_title">تغييرات غير محفوظة</string>
+    <string name="draft_recover_message">وُجدت مسودة غير محفوظة للملف \"%1$s\". هل تريد استعادة تعديلاتك؟</string>
+    <string name="draft_conflict_message">عُدّل \"%1$s\" خارج txtme بعد حفظ مسودتك. اختر النسخة المطلوبة:</string>
+    <string name="draft_unavailable_message">تعذّر الوصول إلى الملف الأصلي \"%1$s\"، لكن تم استرداد مسودة غير محفوظة.</string>
+    <string name="draft_restore">استعادة</string>
+    <string name="draft_discard">تجاهل</string>
+    <string name="draft_use">استخدام المسودة</string>
+    <string name="draft_save_copy">حفظ نسخة</string>
+    <string name="draft_view">عرض المسودة</string>
+    <string name="draft_restored">تمت استعادة المسودة</string>
+    <string name="draft_source_unavailable">الملف الأصلي غير متاح · مسودة مستردة</string>
+    <string name="draft_main_message">وُجدت تعديلات غير محفوظة للملف \"%1$s\". هل تريد فتحه للاسترداد؟</string>
 </resources>

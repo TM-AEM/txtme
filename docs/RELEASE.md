@@ -1399,5 +1399,90 @@ above.
 - **Release blockers:** unsigned release APK/AAB, unverified runtime verification items above, and owner-provided privacy policy / Play store assets.
 - **Recommended next task:** Execute the Phase 24 runtime verification checklist (Phases A–G) on an external host with `adb`, TalkBack-enabled emulator/physical device, and an API 21 AVD/device, record artifact byte sizes and SHA-256 hashes, and then address owner release signing.
 
+---
+
+## 25. Phase 25 durable draft recovery and process-death protection (2026-12-10)
+
+**Status: PARTIAL (implementation, JVM unit tests, build, and lint verified; Android device/emulator verification deferred).**
+
+### Baseline and isolation
+
+- **Project:** `txtme` (`com.txtme.app` / namespace `com.txtme.app`). No unrelated projects (`OpenHandBot`, `Zulti Predictor`, scraping/lottery artifacts) were accessed or modified.
+- **Architecture:** Remains strictly 4 top-level Java classes (`MainActivity`, `EditorActivity`, `FileStore`, `Prefs`), 0 manifest permissions, 0 network calls, `minSdk 21`, and 0 runtime third-party dependencies.
+- **Git state:** `NOT AVAILABLE` (`.git` metadata is absent in `/app/applet`). Pre-existing `debugConfig` in `app/build.gradle` was preserved.
+
+### Draft recovery design & implementation
+
+- **Storage location & isolation:** App-private internal storage (`context.getFilesDir()/drafts/<sha256(uri)>.draft`). Each draft header (`TXTMEDRAFT1`) stores hex-encoded `uri` and `displayName`, `baseSha256`, `baseModified`, `baseSize`, `savedAt`, followed by raw UTF-8 body bytes (`minSdk 21` compatible without `java.util.Base64` or `java.nio.file.Files`). `loadDraft(uri)` verifies exact `uri` equality.
+- **Atomic writes & background debouncing:** `EditorActivity` triggers a `400 ms` `draftDebouncer` on edits and page switches, flushing paginated content (`PageBuffer.fullText`) and persisting atomically on single-threaded `draftExecutor` (`write .tmp` → `flush()` → `FileDescriptor.sync()` → `renameTo(.draft)`). Failed draft writes clean `.tmp` while preserving the last valid `.draft`.
+- **Safe cleanup:** Successful SAF saves (`saveLatest` and `saveSyncOnPause`) only delete a draft via `deleteDraftIfTextMatches(uri, text)` when the written text matches the stored draft text; edits reverted to `lastSavedText` clear the obsolete draft; failed SAF writes retain the draft on disk.
+- **Recovery flows (`EditorActivity.load()` & `MainActivity.onResume()`):**
+  - `ALREADY_SYNCED`: deletes obsolete draft automatically without interrupting the user.
+  - `RESTORE_CLEAN`: prompts `Restore` / `Discard` (or `Save copy` if read-only/oversized) and marks restored content `dirty = true` to autosave to SAF.
+  - `CONFLICT_EXTERNAL_MODIFIED`: never overwrites external changes automatically; offers `Use draft`, `Save copy` (`ACTION_CREATE_DOCUMENT`), or `Discard`.
+  - `SOURCE_UNAVAILABLE`: avoids finishing/crashing or discarding edits; offers `Save copy` (`ACTION_CREATE_DOCUMENT`), `View draft` (read-only + shareable), or `Discard`.
+  - `MainActivity`: checks `draftStore.listDrafts()` off the main thread on startup/resume (skipping external `VIEW`/`EDIT`/`SEND` launches and repeating only once per session via `draftPromptShown`), cleans synced drafts, and offers `Open` / `Later` for pending drafts.
+
+### Verification, tests, and build evidence
+
+- **Tests added:** `app/src/test/java/com/txtme/app/DraftStoreTest.java` (8 tests covering UTF-8/metadata round-trips, recovery across recreated `DraftStore`, paginated `PageBuffer` >256 KB / long-line recovery, `SOURCE_UNAVAILABLE`, failed atomic `.tmp` write preserving prior valid draft, matching-only safe cleanup, `ALREADY_SYNCED`/`RESTORE_CLEAN`/`CONFLICT_EXTERNAL_MODIFIED` classification, and URI isolation/corruption resilience), plus 14 EN/AR recovery string checks added to `AccessibilityResourcesTest`.
+- **Command:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` → exit code `0` (`BUILD SUCCESSFUL`); `compile_applet` → `Build succeeded`.
+- **JVM tests:** **93 passed, 0 skipped, 0 failures, 0 errors** (`AccessibilityResourcesTest` 4, `DebouncerTest` 6, `DraftStoreTest` 8, `EditorActivityTest` 8, `FileStoreEdgeTest` 10, `FileStoreTest` 21, `FontAndSharingTest` 4, `IntegrationTest` 5, `SearchPerformanceTest` 2, `SearchTest` 25).
+- **Lint:** **0 errors, 12 warnings** (no new warnings introduced).
+- **Manifest & dependencies:** 0 manifest permissions; 0 runtime dependencies (`junit:junit:4.13.2` test-only).
+- **Artifacts:** `app-debug.apk` (`com.txtme.app.debug`, `1.0.0-debug`, signed with `debugConfig`), `app-release-unsigned.apk` (`com.txtme.app`, `1.0.0`, **unsigned**), and `app-release.aab` (**unsigned**). Exact post-edit APK/AAB byte sizes and SHA-256 hashes are `NOT TESTED` (stat/hashing shell commands unavailable under container tool rules).
+
+### Deferred runtime checks & personal-use readiness
+
+- **Deferred Android runtime verification:** Process kill during the 400 ms–2,000 ms window, reopening from launcher after kill, live SAF permission revocation/missing document recovery, `Save copy` via `ACTION_CREATE_DOCUMENT`, TalkBack traversal, clipboard cut/copy/paste round-trip, Arabic IME search, API 21 runtime, and physical device testing remain **UNVERIFIED / DEFERRED** until tested on an ADB-connected emulator or physical Android device.
+- **Personal-use readiness verdict:** **NOT YET VERIFIED** (pending runtime execution on Android).
+
+---
+
+## 26. Phase 26 independent draft-recovery audit & reliability hardening (2026-12-10)
+
+**Status: PARTIAL (independent audit, defect remediation, 101/101 JVM tests, build, and lint verified; Android device/emulator verification deferred).**
+
+### Baseline and workspace isolation
+
+- **Project:** `txtme` (`com.txtme.app` / namespace `com.txtme.app`) in `/app/applet`.
+- **Git state:** `NOT AVAILABLE` (no `.git` directory). Pre-existing `debugConfig` signing configuration in `app/build.gradle` preserved.
+- **Constraints upheld:** Pure Java, 4 top-level classes (`MainActivity`, `EditorActivity`, `FileStore`, `Prefs`), 0 manifest permissions, 0 network calls, `minSdk 21`, 0 runtime third-party dependencies.
+
+### Independent audit findings & remediation
+
+| # | Severity | Confirmed defect & source evidence | Smallest safe fix |
+| --- | --- | --- | --- |
+| 1 | **High** | `EditorActivity.saveSyncOnPause()` called `persistDraftAsync()` and later bumped `++draftGeneration` + `draftStore.deleteDraftIfTextMatches(...)` without mutual exclusion against `draftExecutor`'s `if (gen != draftGeneration)` check, allowing a preempted async draft write to resurrect a stale `.draft` after synchronous SAF save succeeded. | Extracted `EditorActivity.DraftCoordinator` synchronizing `generation` checks and `DraftStore` mutations under a shared `guard` lock (`onSyncSaveSuccess`, `writeIfCurrent`). |
+| 2 | **High** | Inside `EditorActivity.saveSyncOnPause()`, if `store.write(uri, text)` failed (`IOException`), draft persistence had only been queued asynchronously on `draftExecutor`, leaving a window where process death after `onPause()` could lose edits typed within the 400 ms debounce window. | Added `DraftCoordinator.onSyncSaveFailure(buildDraft(uri, text))` inside the `catch` path of `saveSyncOnPause()` to synchronously persist and fsync the draft under `guard` while advancing `generation`. |
+| 3 | **Medium** | `EditorActivity.load()` passed `loaded.text` to `DraftStore.evaluateRecovery(...)` without signaling `loaded.truncated == true` (>5 MB file preview), allowing an externally grown >5 MB file whose first 5 MB matched `draft.text` to be misclassified as `ALREADY_SYNCED` and deleted. | Overloaded `DraftStore.evaluateRecovery(..., boolean currentFileTruncated)` so `currentFileTruncated == true` never returns `ALREADY_SYNCED` or `RESTORE_CLEAN` and instead triggers `CONFLICT_EXTERNAL_MODIFIED`. |
+| 4 | **Medium** | `MainActivity.checkPendingDraftsAsync()` posted the startup recovery `AlertDialog` checking only `isFinishing() || isDestroyed() || draftPromptShown`, risking dialog display after navigation paused `MainActivity`. `EditorActivity.load()` also re-opened `showUnavailableSourceDialog` after rotation while `REQ_SAVE_COPY` was pending (`pendingCopyText != null`) and `makeReadOnly()` queried dead URIs on the UI thread. | Tracked `resumed` across `MainActivity.onResume`/`onPause` and gated dialog presentation with `!resumed`; suppressed duplicate `showUnavailableSourceDialog` when `pendingCopyText != null` and used retained draft `displayName` in `makeReadOnly()`. |
+| 5 | **Low** | Crashed writes leaving `<key>.tmp` files in `filesDir/drafts/` were ignored by `DraftStore.listDrafts()` and never reclaimed unless that exact URI was later rewritten or deleted. | Updated `DraftStore.listDrafts()` under `synchronized (lock)` to safely delete abandoned `.tmp` files (`saveDraft` holds the same `lock`, preventing interference with active writes). |
+
+### Regression testing & build evidence
+
+- **Tests added (`app/src/test/java/com/txtme/app/DraftStoreTest.java`, 16 total tests):**
+  - `abandonedTempFilesAreCleanedByListDrafts`
+  - `truncatedHeaderAndForgedInternalUriAreRejected`
+  - `truncatedOversizedPreviewNeverAutoDeletesOrClaimsCleanRestore`
+  - `rapidSuccessiveEditsKeepNewestAndSkipStaleGenerations`
+  - `staleAsyncDraftCannotResurrectAfterSyncSaveSuccess`
+  - `syncSaveFailurePersistsDraftEvenBeforeAsyncQueueRuns`
+  - `completedSaveCleanupDoesNotDeleteNewerDraftFromConcurrentEdit`
+  - `multiplePendingDraftsRemainIndependentlyRecoverable`
+- **Command:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` → exit code `0` (`BUILD SUCCESSFUL`); `compile_applet` → `Build succeeded`.
+- **JVM tests:** **101 passed, 0 skipped, 0 failures, 0 errors** (`AccessibilityResourcesTest` 4, `DebouncerTest` 6, `DraftStoreTest` 16, `EditorActivityTest` 8, `FileStoreEdgeTest` 10, `FileStoreTest` 21, `FontAndSharingTest` 4, `IntegrationTest` 5, `SearchPerformanceTest` 2, `SearchTest` 25). Note: JVM tests validate serialization, ordering, coordination, and state logic; they do not prove Android process death or real SAF provider behavior.
+- **Lint:** **0 errors, 12 warnings** (no new warnings).
+- **Manifest & dependencies:** 0 manifest permissions; 0 runtime dependencies (`junit:junit:4.13.2` test-only).
+- **Artifacts:** `app-debug.apk` (`com.txtme.app.debug`, `1.0.0-debug`, debug-signed via `debugConfig`), `app-release-unsigned.apk` (`com.txtme.app`, `1.0.0`, **unsigned**), and `app-release.aab` (**unsigned**). Exact post-edit artifact byte sizes and SHA-256 hashes are `NOT AVAILABLE` (stat/hashing shell commands unavailable under container rules).
+
+### Remaining risks & deferred verification
+
+- **Remaining architectural risks:** Edits typed within the 400 ms `draftDebouncer` window prior to `onPause()` still rely on `onPause()`/`saveSyncOnPause()` completing or process surviving 400 ms; external SAF `DocumentsProvider` write atomicity and transient provider latency remain runtime-dependent.
+- **Deferred runtime checks:** Android 12 physical-device tests, real process termination during draft writes, TalkBack runtime verification, live SAF permission revocation and recovery, API 21 runtime testing, clipboard round-trip, Arabic IME search, and `Save copy` runtime behavior remain **UNVERIFIED / DEFERRED**.
+- **Personal-use readiness:** **NOT YET VERIFIED**.
+
+
+
 
 

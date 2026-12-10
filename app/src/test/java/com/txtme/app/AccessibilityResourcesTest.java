@@ -41,7 +41,21 @@ public class AccessibilityResourcesTest {
                 "more",
                 "file",
                 "read_only",
-                "pick_folder"
+                "pick_folder",
+                "open",
+                "later",
+                "draft_recover_title",
+                "draft_recover_message",
+                "draft_conflict_message",
+                "draft_unavailable_message",
+                "draft_restore",
+                "draft_discard",
+                "draft_use",
+                "draft_save_copy",
+                "draft_view",
+                "draft_restored",
+                "draft_source_unavailable",
+                "draft_main_message"
         };
 
         for (String key : requiredLocalized) {

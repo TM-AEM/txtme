@@ -1192,6 +1192,8 @@ txtme/
 | TXTME-PHASE-22R | استئناف التحقق وتطبيق عزل المشروع | 🟨 PARTIAL — 81/81 اختبارًا، إصلاح `PageBuffer`، تدقيق API 21/الوصول/SAF؛ التشغيل الفعلي والجهاز محجوبان |
 | TXTME-PHASE-23 | معالجة إمكانية الوصول والتحقق الانحداري | 🟨 PARTIAL — معالجة الفجوات الثماني، 85/85 اختبارًا، Lint 0/12؛ TalkBack والتشغيل الفعلي محجوبان |
 | TXTME-PHASE-24 | التحقق الفعلي على أندرويد وتدقيق الوصول | ⚠️ BLOCKED للتشغيل الفعلي (بلا ADB/محاكي/جهاز/TalkBack) — 85/85 JVM وLint 0/12 مؤكدة |
+| TXTME-PHASE-25 | استرداد المسودات المتين وحماية البيانات عند موت العملية | 🟨 PARTIAL — تنفيذ `FileStore.DraftStore` + `EditorActivity` + `MainActivity`؛ 93/93 JVM وLint 0/12؛ التحقق على الجهاز/المحاكي مؤجّل |
+| TXTME-PHASE-26 | تدقيق مستقل وتقوية موثوقية استرداد المسودات | 🟨 PARTIAL — إصلاح 5 عيوب (سباق `saveSyncOnPause`، حفظ الفشل التزامني، معاينة >5MB المبتورة، حراسة `resumed`، وتنظيف `.tmp`)؛ 101/101 JVM وLint 0/12؛ تشغيل Android مؤجّل |
 | 6 | التكامل مع التطبيقات | 🟨 مكتمل التنفيذ — تحقق الجهاز معلّق |
 | 7 | البناء والتحسين | 🟨 مكتمل التدقيق — Notion غير متاح |
 | 8 | الجودة والاختبار | 🟨 مكتمل التدقيق — جهاز/Notion معلّق |
@@ -1243,6 +1245,8 @@ txtme/
 | 2026-12-10 | TASK TXTME-PHASE-22R (استئناف التحقق وعزل المشروع): تدقيق AI Studio (`/app/applet`، بلا ADB/محاكي)؛ إصلاح `EditorActivity.PageBuffer` عند قص صفحة كاملة؛ 81/81 اختبارًا (+3 `PageBuffer`، +2 بحث عربي)؛ lint 0/15؛ تدقيق مصدري للوصول (8 ملاحظات) وتوافق API 21؛ فحوص التشغيل/الجهاز/التوقيع محجوبة؛ الجاهزية **NOT YET VERIFIED** |
 | 2026-12-10 | TASK TXTME-PHASE-23 (معالجة إمكانية الوصول): حل الفجوات الثماني (أهداف 48dp، `labelFor`، أوصاف الخط/البحث/الإعدادات، `AccessibilityDelegate` للخط الثابت، `ACCESSIBILITY_LIVE_REGION_POLITE`، `file_name_hint` في إعادة التسمية)؛ 85/85 اختبارًا (+4 `AccessibilityResourcesTest`)؛ lint 0 أخطاء / 12 تحذيرًا؛ TalkBack والتشغيل الفعلي/API 21/التوقيع محجوبة |
 | 2026-12-10 | TASK TXTME-PHASE-24 (التحقق الفعلي على أندرويد): فشل استعادة التشغيل الفعلي لعدم توفر ADB أو محاكي `txtme-api30`/API 21 أو جهاز فعلي أو TalkBack في حاوية AI Studio Build؛ لا تعديل على كود التطبيق/الاختبار؛ البناء الكامل و85/85 اختبارًا وlint 0/12 مؤكدة؛ الأحجام وSHA-256 غير مقاسة (`NOT TESTED`)؛ الجاهزية **NOT YET VERIFIED** |
+| 2026-12-10 | TASK TXTME-PHASE-25 (استرداد المسودات المتين): مسودات ذرّية محلية داخل `filesDir/drafts` (`FileStore.DraftStore`) مع debounce 400ms خلفي ودمج الصفحات وفحص تعارض التعديل الخارجي وفقدان مصدر SAF واستئناف `MainActivity`؛ 93/93 اختبارًا (+8 `DraftStoreTest`)، lint 0 أخطاء / 12 تحذيرًا، بناء debug/release/AAB ناجح؛ تحقق الجهاز/موت العملية الفعلي مؤجّل؛ الجاهزية **NOT YET VERIFIED** |
+| 2026-12-10 | TASK TXTME-PHASE-26 (تدقيق مستقل لاسترداد المسودات): استخراج `EditorActivity.DraftCoordinator` وإصلاح سباق `saveSyncOnPause` وحفظ الفشل التزامني ومعاينة >5MB المبتورة وحراسة `MainActivity.resumed` وتنظيف `.tmp` اليتيمة؛ 101/101 اختبارًا (+8 `DraftStoreTest`)، lint 0 أخطاء / 12 تحذيرًا، بناء debug/release/AAB ناجح؛ التحقق على الجهاز/المحاكي مؤجّل؛ الجاهزية **NOT YET VERIFIED** |
 
 ---
 

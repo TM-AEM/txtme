@@ -11,10 +11,16 @@ import android.os.Process;
 import android.provider.DocumentsContract;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.SyncFailedException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -22,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 final class FileStore {
@@ -370,6 +377,18 @@ final class FileStore {
         return -1L;
     }
 
+    long lastModifiedOf(Uri docUri) {
+        try (Cursor cursor = resolver().query(docUri,
+                new String[]{DocumentsContract.Document.COLUMN_LAST_MODIFIED}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                return cursor.getLong(0);
+            }
+        } catch (Exception ignored) {
+            // Modification time unknown.
+        }
+        return -1L;
+    }
+
     static byte[] encodeUtf8(String text) {
         return text.getBytes(StandardCharsets.UTF_8);
     }
@@ -500,5 +519,363 @@ final class FileStore {
             return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
         }
         return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    DraftStore draftStore() {
+        return new DraftStore(new File(app.getFilesDir(), "drafts"));
+    }
+
+    static String sha256Hex(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+            return bytesToHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        char[] hexChars = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hexChars[v >>> 4];
+            out[i * 2 + 1] = hexChars[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    private static String stringToHex(String text) {
+        return bytesToHex((text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String hexToString(String hex) {
+        if (hex == null || (hex.length() & 1) != 0) {
+            return null;
+        }
+        byte[] bytes = new byte[hex.length() / 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) {
+                return null;
+            }
+            bytes[i] = (byte) ((hi << 4) | lo);
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    static final class Draft {
+        final String uri;
+        final String displayName;
+        final String baseSha256;
+        final long baseModified;
+        final long baseSize;
+        final long savedAt;
+        final String text;
+
+        Draft(String uri, String displayName, String baseSha256,
+                long baseModified, long baseSize, long savedAt, String text) {
+            this.uri = uri;
+            this.displayName = displayName == null ? "" : displayName;
+            this.baseSha256 = baseSha256 == null ? "" : baseSha256;
+            this.baseModified = baseModified;
+            this.baseSize = baseSize;
+            this.savedAt = savedAt;
+            this.text = text == null ? "" : text;
+        }
+    }
+
+    enum RecoveryAction {
+        NONE,
+        ALREADY_SYNCED,
+        RESTORE_CLEAN,
+        CONFLICT_EXTERNAL_MODIFIED,
+        SOURCE_UNAVAILABLE
+    }
+
+    static final class RecoveryEvaluation {
+        final RecoveryAction action;
+        final Draft draft;
+        final boolean externalNewer;
+
+        RecoveryEvaluation(RecoveryAction action, Draft draft, boolean externalNewer) {
+            this.action = action;
+            this.draft = draft;
+            this.externalNewer = externalNewer;
+        }
+    }
+
+    static final class DraftStore {
+        private static final String HEADER_MAGIC = "TXTMEDRAFT1";
+        private static final String HEADER_END = "---";
+        private static final String DRAFT_EXT = ".draft";
+        private static final String TMP_EXT = ".tmp";
+        private static final int MAX_HEADER_BYTES = 16 * 1024;
+
+        private final File dir;
+        private final Object lock = new Object();
+
+        DraftStore(File dir) {
+            this.dir = dir;
+        }
+
+        String keyForUri(String uri) {
+            return sha256Hex(uri);
+        }
+
+        File draftFile(String uri) {
+            return new File(dir, keyForUri(uri) + DRAFT_EXT);
+        }
+
+        void saveDraft(Draft draft) throws IOException {
+            if (draft == null || draft.uri == null || draft.uri.isEmpty()) {
+                throw new IOException("Invalid draft URI");
+            }
+            String key = keyForUri(draft.uri);
+            StringBuilder header = new StringBuilder();
+            header.append(HEADER_MAGIC).append('\n')
+                    .append("uri=").append(stringToHex(draft.uri)).append('\n')
+                    .append("name=").append(stringToHex(draft.displayName)).append('\n')
+                    .append("baseSha256=").append(draft.baseSha256).append('\n')
+                    .append("baseModified=").append(draft.baseModified).append('\n')
+                    .append("baseSize=").append(draft.baseSize).append('\n')
+                    .append("savedAt=").append(draft.savedAt).append('\n')
+                    .append(HEADER_END).append('\n');
+            byte[] headerBytes = header.toString().getBytes(StandardCharsets.UTF_8);
+            byte[] bodyBytes = encodeUtf8(draft.text);
+
+            synchronized (lock) {
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw new IOException("Could not create drafts directory");
+                }
+                File target = new File(dir, key + DRAFT_EXT);
+                File tmp = new File(dir, key + TMP_EXT);
+                try {
+                    try (FileOutputStream out = new FileOutputStream(tmp)) {
+                        out.write(headerBytes);
+                        out.write(bodyBytes);
+                        out.flush();
+                        try {
+                            out.getFD().sync();
+                        } catch (SyncFailedException ignored) {
+                            // Filesystem may not support fsync; proceed with atomic rename.
+                        }
+                    }
+                    if (!tmp.renameTo(target)) {
+                        throw new IOException("Could not replace draft file");
+                    }
+                } catch (IOException | RuntimeException e) {
+                    if (tmp.isFile()) {
+                        tmp.delete();
+                    }
+                    if (e instanceof IOException) {
+                        throw (IOException) e;
+                    }
+                    throw new IOException("Draft write failed", e);
+                }
+            }
+        }
+
+        Draft loadDraft(String uri) {
+            if (uri == null || uri.isEmpty()) {
+                return null;
+            }
+            synchronized (lock) {
+                File target = draftFile(uri);
+                if (!target.isFile()) {
+                    return null;
+                }
+                Draft draft = readDraftFile(target);
+                if (draft == null || !uri.equals(draft.uri)) {
+                    return null;
+                }
+                return draft;
+            }
+        }
+
+        List<Draft> listDrafts() {
+            synchronized (lock) {
+                List<Draft> out = new ArrayList<>();
+                if (!dir.isDirectory()) {
+                    return out;
+                }
+                File[] files = dir.listFiles();
+                if (files == null) {
+                    return out;
+                }
+                for (File f : files) {
+                    if (!f.isFile()) {
+                        continue;
+                    }
+                    String name = f.getName();
+                    if (name.endsWith(TMP_EXT)) {
+                        f.delete();
+                    } else if (name.endsWith(DRAFT_EXT)) {
+                        Draft d = readDraftFile(f);
+                        if (d != null) {
+                            out.add(d);
+                        }
+                    }
+                }
+                Collections.sort(out, (a, b) -> Long.compare(b.savedAt, a.savedAt));
+                return out;
+            }
+        }
+
+        void deleteDraft(String uri) {
+            if (uri == null || uri.isEmpty()) {
+                return;
+            }
+            synchronized (lock) {
+                String key = keyForUri(uri);
+                File target = new File(dir, key + DRAFT_EXT);
+                if (target.isFile()) {
+                    target.delete();
+                }
+                File tmp = new File(dir, key + TMP_EXT);
+                if (tmp.isFile()) {
+                    tmp.delete();
+                }
+            }
+        }
+
+        boolean deleteDraftIfTextMatches(String uri, String savedText) {
+            if (uri == null || uri.isEmpty()) {
+                return false;
+            }
+            String expected = savedText == null ? "" : savedText;
+            synchronized (lock) {
+                Draft existing = loadDraft(uri);
+                if (existing == null || !Objects.equals(existing.text, expected)) {
+                    return false;
+                }
+                deleteDraft(uri);
+                return true;
+            }
+        }
+
+        static RecoveryEvaluation evaluateRecovery(
+                Draft draft, String currentFileText, long currentFileModified, boolean sourceReadable) {
+            return evaluateRecovery(draft, currentFileText, currentFileModified, sourceReadable, false);
+        }
+
+        static RecoveryEvaluation evaluateRecovery(
+                Draft draft, String currentFileText, long currentFileModified,
+                boolean sourceReadable, boolean currentFileTruncated) {
+            if (draft == null) {
+                return new RecoveryEvaluation(RecoveryAction.NONE, null, false);
+            }
+            if (!sourceReadable) {
+                return new RecoveryEvaluation(RecoveryAction.SOURCE_UNAVAILABLE, draft, false);
+            }
+            if (currentFileTruncated) {
+                boolean externalNewer = currentFileModified > 0 && draft.savedAt > 0
+                        && currentFileModified > draft.savedAt;
+                return new RecoveryEvaluation(
+                        RecoveryAction.CONFLICT_EXTERNAL_MODIFIED, draft, externalNewer);
+            }
+            String currentText = currentFileText == null ? "" : currentFileText;
+            if (currentText.equals(draft.text)) {
+                return new RecoveryEvaluation(RecoveryAction.ALREADY_SYNCED, draft, false);
+            }
+            String currentSha = sha256Hex(currentText);
+            if (!draft.baseSha256.isEmpty() && draft.baseSha256.equals(currentSha)) {
+                return new RecoveryEvaluation(RecoveryAction.RESTORE_CLEAN, draft, false);
+            }
+            boolean externalNewer = currentFileModified > 0 && draft.savedAt > 0
+                    && currentFileModified > draft.savedAt;
+            return new RecoveryEvaluation(
+                    RecoveryAction.CONFLICT_EXTERNAL_MODIFIED, draft, externalNewer);
+        }
+
+        private static Draft readDraftFile(File file) {
+            byte[] all;
+            try (FileInputStream in = new FileInputStream(file)) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                all = bos.toByteArray();
+            } catch (IOException e) {
+                return null;
+            }
+
+            int pos = 0;
+            String magic = null;
+            String uri = null;
+            String name = "";
+            String baseSha256 = "";
+            long baseModified = -1L;
+            long baseSize = -1L;
+            long savedAt = 0L;
+            boolean headerEnded = false;
+
+            while (pos < all.length && pos < MAX_HEADER_BYTES) {
+                int nl = -1;
+                for (int i = pos; i < all.length && i < MAX_HEADER_BYTES; i++) {
+                    if (all[i] == '\n') {
+                        nl = i;
+                        break;
+                    }
+                }
+                if (nl < 0) {
+                    return null;
+                }
+                String line = new String(all, pos, nl - pos, StandardCharsets.UTF_8);
+                pos = nl + 1;
+                if (magic == null) {
+                    if (!HEADER_MAGIC.equals(line)) {
+                        return null;
+                    }
+                    magic = line;
+                    continue;
+                }
+                if (HEADER_END.equals(line)) {
+                    headerEnded = true;
+                    break;
+                }
+                int eq = line.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                String k = line.substring(0, eq);
+                String v = line.substring(eq + 1);
+                if ("uri".equals(k)) {
+                    uri = hexToString(v);
+                } else if ("name".equals(k)) {
+                    String decoded = hexToString(v);
+                    if (decoded == null) {
+                        return null;
+                    }
+                    name = decoded;
+                } else if ("baseSha256".equals(k)) {
+                    baseSha256 = v;
+                } else if ("baseModified".equals(k)) {
+                    baseModified = parseLongOrDefault(v, -1L);
+                } else if ("baseSize".equals(k)) {
+                    baseSize = parseLongOrDefault(v, -1L);
+                } else if ("savedAt".equals(k)) {
+                    savedAt = parseLongOrDefault(v, 0L);
+                }
+            }
+
+            if (!headerEnded || uri == null || uri.isEmpty()) {
+                return null;
+            }
+            String body = new String(all, pos, all.length - pos, StandardCharsets.UTF_8);
+            return new Draft(uri, name, baseSha256, baseModified, baseSize, savedAt, body);
+        }
+
+        private static long parseLongOrDefault(String value, long fallback) {
+            try {
+                return Long.parseLong(value);
+            } catch (NumberFormatException e) {
+                return fallback;
+            }
+        }
     }
 }
