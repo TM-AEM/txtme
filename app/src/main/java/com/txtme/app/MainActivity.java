@@ -340,6 +340,7 @@ public class MainActivity extends Activity {
 
     private void renameFile(FileStore.Doc doc) {
         final EditText input = new EditText(this);
+        input.setHint(R.string.file_name_hint);
         input.setSingleLine(true);
         input.setText(doc.name);
         input.setSelection(input.getText().length());
@@ -445,6 +446,8 @@ public class MainActivity extends Activity {
         themeLabel.setText(R.string.theme);
         box.addView(themeLabel);
 
+        int minTouch = Math.round(48f * getResources().getDisplayMetrics().density);
+
         final RadioGroup group = new RadioGroup(this);
         String[] labels = {getString(R.string.theme_system), getString(R.string.theme_light), getString(R.string.theme_dark)};
         int[] values = {Prefs.THEME_SYSTEM, Prefs.THEME_LIGHT, Prefs.THEME_DARK};
@@ -453,6 +456,8 @@ public class MainActivity extends Activity {
             radio.setId(View.generateViewId());
             radio.setText(labels[i]);
             radio.setTag(values[i]);
+            radio.setMinHeight(minTouch);
+            radio.setMinimumHeight(minTouch);
             if (prefs.theme() == values[i]) {
                 radio.setChecked(true);
             }
@@ -463,6 +468,8 @@ public class MainActivity extends Activity {
         final CheckBox mono = new CheckBox(this);
         mono.setText(R.string.monospace);
         mono.setChecked(prefs.monospace());
+        mono.setMinHeight(minTouch);
+        mono.setMinimumHeight(minTouch);
         box.addView(mono);
 
         TextView sizeLabel = new TextView(this);
@@ -474,11 +481,22 @@ public class MainActivity extends Activity {
         final TextView sizeValue = new TextView(this);
         sizeValue.setText(getString(R.string.font_size_value, size[0]));
         sizeValue.setGravity(Gravity.CENTER);
+        sizeValue.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
 
         Button minus = new Button(this);
         minus.setText("\u2212");
+        minus.setContentDescription(getString(R.string.font_size_decrease));
+        minus.setMinimumWidth(minTouch);
+        minus.setMinimumHeight(minTouch);
+        minus.setMinWidth(minTouch);
+        minus.setMinHeight(minTouch);
         Button plus = new Button(this);
         plus.setText("+");
+        plus.setContentDescription(getString(R.string.font_size_increase));
+        plus.setMinimumWidth(minTouch);
+        plus.setMinimumHeight(minTouch);
+        plus.setMinWidth(minTouch);
+        plus.setMinHeight(minTouch);
         minus.setOnClickListener(v -> {
             if (size[0] > Prefs.MIN_FONT_SIZE) {
                 size[0]--;

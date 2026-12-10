@@ -34,6 +34,10 @@
     <string name="monospace">Monospace font</string>
     <string name="font_size">Font size</string>
     <string name="font_size_value">%1$d sp</string>
+    <string name="font_size_decrease">Decrease font size</string>
+    <string name="font_size_increase">Increase font size</string>
+    <string name="font_down_symbol" translatable="false">A−</string>
+    <string name="font_up_symbol" translatable="false">A+</string>
 
     <string name="share">Share</string>
     <string name="share_failed">Could not share</string>

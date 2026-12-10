@@ -1,7 +1,7 @@
 # خطة تطبيق txtme — الخطة المكتملة
 
 > **آخر تحديث:** 2026-12-10
-> **الحالة العامة:** 🟨 قيد التنفيذ — المرحلة 22R مكتملة للتدقيق المصدري واختبارات JVM (81/81) وإصلاح تنقل الصفحات الفارغة؛ فحوص التشغيل (الحافظة، البحث العربي العملي، دورة الحياة/SAF، TalkBack، API 21، الجهاز الفعلي) والتوقيع ما زالت محجوبة
+> **الحالة العامة:** 🟨 قيد التنفيذ — المرحلة 23 مكتملة لمعالجة فجوات إمكانية الوصول الثماني مصدريًا وعبر اختبارات JVM (85/85) وLint (0 أخطاء / 12 تحذيرًا)؛ التحقق الفعلي بـ TalkBack والمحاكي والجهاز الفعلي وAPI 21 والتوقيع ما زال محجوبًا
 
 هذا المستند هو الخطة الرسمية لتطبيق **txtme**. يبدأ بالخطة المبدئية ثم يوسّعها إلى خطة
 مكتملة مقسّمة إلى مراحل وأقسام، ولكل قسم مهام ومعايير قبول وحالة يتم تحديثها عند
@@ -965,6 +965,29 @@ txtme/
 
 ---
 
+### مهمة TXTME-PHASE-23 — معالجة إمكانية الوصول والتحقق الانحداري
+
+**الحالة:** 🟨 PARTIAL — مكتمل للتعديل المصدري واختبارات JVM وLint؛ التحقق الفعلي عبر TalkBack والمحاكي/الجهاز الفعلي وAPI 21 **BLOCKED** لعدم توفر محاكي أو جهاز Android أو TalkBack في بيئة AI Studio (`/app/applet`).
+
+**معالجة الفجوات الثماني (Phase 22R → Phase 23):**
+1. **تسمية المحرر (`activity_editor.xml` + `values*/strings.xml`):** إبقاء `android:labelFor="@id/editor"` على `@id/title` مع `android:text="@string/untitled"` (يُستبدل فورًا في `EditorActivity.onCreate()` باسم الملف وفي `makeReadOnly()` مع `Read-only`/`قراءة فقط`)، دون إضافة `android:hint` متعارض حتى يتجنب إعلانات TalkBack المكررة ويزيل تحذيري `LabelFor` من Lint.
+2. **أزرار حجم الخط في المحرر (`activity_editor.xml` + `values*/strings.xml`):** توسيع `btnFontDown` و`btnFontUp` إلى `48dp × 48dp`، وإضافة `clickable="true"` و`focusable="true"`، وإضافة `contentDescription` من `@string/font_size_decrease` و`@string/font_size_increase` بالعربية والإنجليزية، ونقل الرمزين `"A−"`/`"A+"` إلى `@string/font_down_symbol`/`@string/font_up_symbol` (إزالة تحذيري `HardcodedText`).
+3. **زرا الخط الثابت والمشاركة (`activity_editor.xml`):** توسيع `btnMonospace` و`btnShare` إلى `48dp × 48dp`.
+4. **حالة الخط الثابت الوصولية (`EditorActivity.java`):** إضافة `View.AccessibilityDelegate` على `btnMonospace` يضبط `setCheckable(true)` و`setChecked(prefs.monospace())` بالإضافة إلى `btnMonospace.setSelected(monospace)` في `applyEditorStyle()` بدل الاعتماد على الشفافية فقط.
+5. **أزرار تنقّل الصفحات (`activity_editor.xml` + `EditorActivity.java`):** توسيع `btnPagePrev` و`btnPageNext` إلى `48dp × 48dp` مع الإبقاء على `setEnabled(...)` لعرض حالة التعطيل لقارئ الشاشة وتسمية الصفحات العربية/الإنجليزية.
+6. **زر مسح البحث (`activity_main.xml`):** توسيع `btnClearSearch` إلى `48dp × 48dp` مع الإبقاء على `@string/clear_search`.
+7. **عناصر نافذة الإعدادات (`MainActivity.showSettings()`):** إضافة `contentDescription` لأزرار `−`/`+` من `@string/font_size_decrease`/`@string/font_size_increase`، وفرض حد `48dp` (`Math.round(48f * density)`) عبر `setMinWidth`/`setMinHeight`/`setMinimumWidth`/`setMinimumHeight` لأزرار الحجم و`setMinHeight`/`setMinimumHeight` لخيارات المظهر والخط الثابت، وتعيين `ACCESSIBILITY_LIVE_REGION_POLITE` على `sizeValue`.
+8. **حوار إعادة التسمية (`MainActivity.renameFile()`):** إضافة `input.setHint(R.string.file_name_hint)` مع الإبقاء على تعبئة الاسم الحالي وتحديده.
+
+**الاختبارات والتحقق الانحداري:**
+- إضافة `/app/src/test/java/com/txtme/app/AccessibilityResourcesTest.java` (4 اختبارات) للتحقق من وجود جميع الأوصاف في الإنجليزية والعربية، وأبعاد `>= 48dp` في `activity_editor.xml` و`activity_main.xml`، و`labelFor="@id/editor"` و`text="@string/untitled"`، وأيقونة `item_file.xml`.
+- `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint`: exit `0` (`BUILD SUCCESSFUL`).
+- اختبارات JVM: **85/85** ناجحة (0 فشل، 0 أخطاء، 0 متجاوز).
+- Lint: **0 أخطاء / 12 تحذيرًا** (انخفضت من 15 باختفاء `LabelFor` و`HardcodedText`).
+- التحقق عبر TalkBack والجهاز الفعلي وAPI 21: **BLOCKED**؛ جاهزية الاستخدام الشخصي **NOT YET VERIFIED** (بانتظار فحوص التشغيل المتبقية).
+
+---
+
 ### المرحلة 4 — المحرر
 
 **مهمة التدقيق الحالية:** TXTME-PHASE-03 — إعادة تدقيق المحرر والحفظ التلقائي (2026-12-09).
@@ -1144,6 +1167,7 @@ txtme/
 | TXTME-PHASE-20 | معالجة ANR واستجابة الملفات الكبيرة | ✅ مكتمل للتحقق المتاح — 3MB/5MB/حدّي/قراءة فقط/إعادة تسمية ناجحة |
 | TXTME-PHASE-21 | انحدار الميزات المتبقية وجاهزية الاستخدام الشخصي | 🟨 مكتمل للتحقق المتاح — API 30؛ الحافظة/TalkBack/API 21/التوقيع محجوبة |
 | TXTME-PHASE-22R | استئناف التحقق وتطبيق عزل المشروع | 🟨 PARTIAL — 81/81 اختبارًا، إصلاح `PageBuffer`، تدقيق API 21/الوصول/SAF؛ التشغيل الفعلي والجهاز محجوبان |
+| TXTME-PHASE-23 | معالجة إمكانية الوصول والتحقق الانحداري | 🟨 PARTIAL — معالجة الفجوات الثماني، 85/85 اختبارًا، Lint 0/12؛ TalkBack والتشغيل الفعلي محجوبان |
 | 6 | التكامل مع التطبيقات | 🟨 مكتمل التنفيذ — تحقق الجهاز معلّق |
 | 7 | البناء والتحسين | 🟨 مكتمل التدقيق — Notion غير متاح |
 | 8 | الجودة والاختبار | 🟨 مكتمل التدقيق — جهاز/Notion معلّق |
@@ -1193,6 +1217,7 @@ txtme/
 | 2026-12-09 | TASK TXTME-PHASE-20 (ANR والملفات الكبيرة): صفحة 16K + عتبة سطر 16K، حفظ دمجي خلفي؛ 3MB/5MB/5MB حدّي/1MB/100KB أحادي ومتعدد/قراءة فقط/إعادة تسمية/حذف/تنقل صفحات ناجحة على API 30؛ 76/76؛ lint 0/15؛ Debug 82,876 / Release 38,816 / AAB 55,799؛ لا ANR جديد |
 | 2026-12-09 | TASK TXTME-PHASE-21 (انحدار الميزات المتبقية): عربية RTL، أسماء طويلة، مشاركة SMS، VIEW صغير/كبير/مفقود، SEND، قراءة فقط، حد 5MB، صفحات 40K و480K، دمج P1/P2، إعادة تسمية/حذف/تكرار/ملف فارغ، فاتح/داكن/نظام، 10–32sp/خط ثابت؛ 76/76، lint 0/15، نفس تحف Phase 20؛ محجوب: الحافظة، TalkBack، API 21، التوقيع |
 | 2026-12-10 | TASK TXTME-PHASE-22R (استئناف التحقق وعزل المشروع): تدقيق AI Studio (`/app/applet`، بلا ADB/محاكي)؛ إصلاح `EditorActivity.PageBuffer` عند قص صفحة كاملة؛ 81/81 اختبارًا (+3 `PageBuffer`، +2 بحث عربي)؛ lint 0/15؛ تدقيق مصدري للوصول (8 ملاحظات) وتوافق API 21؛ فحوص التشغيل/الجهاز/التوقيع محجوبة؛ الجاهزية **NOT YET VERIFIED** |
+| 2026-12-10 | TASK TXTME-PHASE-23 (معالجة إمكانية الوصول): حل الفجوات الثماني (أهداف 48dp، `labelFor`، أوصاف الخط/البحث/الإعدادات، `AccessibilityDelegate` للخط الثابت، `ACCESSIBILITY_LIVE_REGION_POLITE`، `file_name_hint` في إعادة التسمية)؛ 85/85 اختبارًا (+4 `AccessibilityResourcesTest`)؛ lint 0 أخطاء / 12 تحذيرًا؛ TalkBack والتشغيل الفعلي/API 21/التوقيع محجوبة |
 
 ---
 

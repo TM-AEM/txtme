@@ -34,6 +34,8 @@
     <string name="monospace">خط ثابت العرض</string>
     <string name="font_size">حجم الخط</string>
     <string name="font_size_value">%1$d sp</string>
+    <string name="font_size_decrease">تصغير حجم الخط</string>
+    <string name="font_size_increase">تكبير حجم الخط</string>
 
     <string name="share">مشاركة</string>
     <string name="share_failed">تعذّرت المشاركة</string>

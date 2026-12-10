@@ -14,6 +14,7 @@ import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.TextView;
@@ -115,6 +116,14 @@ public class EditorActivity extends Activity {
         findViewById(R.id.btnFontUp).setOnClickListener(v -> changeFont(1));
         findViewById(R.id.btnFontDown).setOnClickListener(v -> changeFont(-1));
         btnMonospace.setOnClickListener(v -> toggleMonospace());
+        btnMonospace.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setCheckable(true);
+                info.setChecked(prefs != null && prefs.monospace());
+            }
+        });
         btnPagePrev.setOnClickListener(v -> movePage(-1));
         btnPageNext.setOnClickListener(v -> movePage(1));
 
@@ -512,9 +521,11 @@ public class EditorActivity extends Activity {
     }
 
     private void applyEditorStyle() {
+        boolean monospace = prefs.monospace();
         editor.setTextSize(prefs.fontSize());
-        editor.setTypeface(prefs.monospace() ? Typeface.MONOSPACE : Typeface.DEFAULT);
-        btnMonospace.setAlpha(prefs.monospace() ? 1f : 0.5f);
+        editor.setTypeface(monospace ? Typeface.MONOSPACE : Typeface.DEFAULT);
+        btnMonospace.setSelected(monospace);
+        btnMonospace.setAlpha(monospace ? 1f : 0.5f);
     }
 
     private String displayName(Uri target) {

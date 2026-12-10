@@ -1,4 +1,4 @@
-# txtme — Release Preparation (TXTME-PHASE-22R)
+# txtme — Release Preparation (TXTME-PHASE-23)
 
 > **Status: NOT READY FOR GOOGLE PLAY SUBMISSION.**
 >
@@ -57,8 +57,15 @@
 > lint 0 errors / 15 warnings, and completed source-level accessibility and API 21
 > audits. Personal-use readiness remains NOT YET VERIFIED.**
 >
+> **Phase 23 verdict: PARTIAL — resolved all 8 source-level accessibility gaps
+> identified in Phase 22R without adding dependencies or permissions; added 4
+> accessibility/resource JVM regression tests (85/85 passing) and reduced lint
+> warnings from 15 to 12 (0 errors). Live TalkBack traversal, emulator/physical-device
+> regression, API 21 runtime verification, and release signing remain BLOCKED.
+> Personal-use readiness remains NOT YET VERIFIED.**
+>
 > The Release APK and AAB are **unsigned**. Device verification is **PARTIAL —
-> historical emulator API 30 only (Phase 19–21); Phase 22R runtime checks BLOCKED**.
+> historical emulator API 30 only (Phase 19–21); Phase 22R–23 runtime checks BLOCKED**.
 > Store assets, privacy-policy publication, and Play declarations require owner
 > action. This document is a preparation record, not a submission approval.
 
@@ -1295,4 +1302,38 @@ above.
 - **Personal-use readiness verdict:** **NOT YET VERIFIED** — runtime clipboard round-trip, Arabic IME search input, process-death durability, live SAF permission revocation, TalkBack audit, API 21 runtime verification, and physical-device verification remain **BLOCKED**.
 - **Release blockers:** unsigned release APK/AAB, incomplete device/API 21/accessibility verification, and owner-provided privacy policy / Play store assets.
 - **Recommended next task:** Run the remaining runtime verification matrix (clipboard cut/copy/paste round-trip, Arabic IME search, live SAF permission revocation, process-death check, TalkBack traversal, and API 21 check) on a real ADB-connected emulator/physical device, then record exact artifact sizes/hashes and address owner release signing.
+
+---
+
+## 23. Phase 23 accessibility remediation and regression verification (2026-12-10)
+
+**Status: PARTIAL.** All 8 source-level accessibility gaps identified in Phase 22R were remediated cleanly in pure Java and XML resources without adding dependencies, AndroidX/Material, network calls, or permissions. Live TalkBack, emulator, physical device, and API 21 runtime verification remain **BLOCKED** in this AI Studio Build container (`/app/applet`).
+
+### Accessibility remediation summary
+
+| # | Area | Source / JVM status | TalkBack runtime status | Changes & evidence |
+| --- | --- | --- | --- | --- |
+| 1 | Editor label/hint (`activity_editor.xml`) | **PASS** | **BLOCKED** | Kept `android:labelFor="@id/editor"` on `@id/title` and added fallback `android:text="@string/untitled"` (replaced at runtime by filename and `· Read-only` when read-only); omitted `android:hint` on `@id/editor` so TalkBack and lint avoid redundant/conflicting label+hint announcements (`LabelFor` warnings 2 → 0). |
+| 2 | Editor font size buttons (`btnFontDown`, `btnFontUp`) | **PASS** | **BLOCKED** | Resized both to `48dp × 48dp`, added `clickable="true"`, `focusable="true"`, localized `contentDescription` (`font_size_decrease` / `font_size_increase` in `en` & `ar`), and `@string/font_down_symbol` / `@string/font_up_symbol` (`HardcodedText` warnings 2 → 0). |
+| 3 | Monospace & Share targets (`btnMonospace`, `btnShare`) | **PASS** | **BLOCKED** | Resized both from `44dp × 44dp` to `48dp × 48dp` while preserving `@string/monospace` and `@string/share` descriptions. |
+| 4 | Monospace toggle state (`EditorActivity.java`) | **PASS (source audit)** | **BLOCKED** | Attached a `View.AccessibilityDelegate` to `btnMonospace` setting `info.setCheckable(true)` and `info.setChecked(prefs != null && prefs.monospace())`, and updated `applyEditorStyle()` to call `btnMonospace.setSelected(monospace)` alongside `setAlpha(...)`. |
+| 5 | Pagination controls (`btnPagePrev`, `btnPageNext`) | **PASS** | **BLOCKED** | Resized both from `48dp × 40dp` to `48dp × 48dp`; preserved `setEnabled(...)` in `updatePageBar()` and localized `page_prev` / `page_next` descriptions and `page_status` labels. |
+| 6 | Search clear button (`btnClearSearch`) | **PASS** | **BLOCKED** | Resized from `40dp × 40dp` to `48dp × 48dp`; preserved `@string/clear_search` and `closeSearch()` behavior. |
+| 7 | Settings dialog (`MainActivity.showSettings()`) | **PASS (source audit)** | **BLOCKED** | Added `contentDescription` (`font_size_decrease` / `font_size_increase`) to `minus`/`plus`, enforced 48dp minimum touch targets (`Math.round(48f * density)`) on `minus`/`plus` (`setMinimumWidth`/`Height`, `setMinWidth`/`Height`) and `radio`/`mono` (`setMinHeight`/`setMinimumHeight`), and enabled `View.ACCESSIBILITY_LIVE_REGION_POLITE` on `sizeValue`. |
+| 8 | Rename dialog (`MainActivity.renameFile()`) | **PASS (source audit)** | **BLOCKED** | Added `input.setHint(R.string.file_name_hint)` matching `createFile()` while preserving pre-filled filename and cursor selection. |
+
+### Regression, build, and lint evidence
+
+- **Test suite added:** `app/src/test/java/com/txtme/app/AccessibilityResourcesTest.java` (4 tests checking bilingual EN/AR strings, `48dp` layout targets across `activity_editor.xml` and `activity_main.xml`, `labelFor`/`untitled` linkage, and `item_file.xml` icon description).
+- **Command:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint`
+- **Exit code:** `0` (`BUILD SUCCESSFUL`)
+- **JVM tests:** **85 passed, 0 skipped, 0 failures, 0 errors** (`AccessibilityResourcesTest` 4, `DebouncerTest` 6, `EditorActivityTest` 8, `FileStoreEdgeTest` 10, `FileStoreTest` 21, `FontAndSharingTest` 4, `IntegrationTest` 5, `SearchPerformanceTest` 2, `SearchTest` 25).
+- **Lint:** **0 errors, 12 warnings** (down from 15: `HardcodedText` 2 → 0 and `LabelFor` 1 → 0; remaining warnings are preexisting `AndroidGradlePluginVersion` 1, `DataExtractionRules` 1, `Recycle` 2, `Overdraw` 3, `MonochromeLauncherIcon` 1, `Autofill` 2, `SetTextI18n` 2).
+- **Artifacts:** `app/build/outputs/apk/debug/output-metadata.json` (`app-debug.apk`, signed with `debugConfig`), `app/build/outputs/apk/release/output-metadata.json` (`app-release-unsigned.apk`, **unsigned**), and `app-release.aab` (**unsigned**). Exact post-edit artifact byte sizes and SHA-256 hashes were `NOT TESTED` because stat/hashing shell commands are outside allowed container commands.
+- **Permissions / dependencies:** 0 manifest permissions; JUnit 4 (`testImplementation` only); no AndroidX, Material, network, or signing changes.
+
+### Remaining blockers and personal-use readiness
+
+- **Personal-use readiness verdict:** **NOT YET VERIFIED** — TalkBack live traversal/announcements, clipboard cut/copy/paste round-trip, Arabic IME search, live SAF permission revocation, process-death durability, API 21 runtime verification, and physical-device verification remain **BLOCKED**.
+- **Release blockers:** unsigned release APK/AAB, unverified runtime checks (including TalkBack and API 21), and owner-provided privacy policy / Play store assets.
 

@@ -32,14 +32,16 @@
             android:layout_weight="1"
             android:layout_marginStart="4dp"
             android:ellipsize="middle"
+            android:labelFor="@id/editor"
             android:singleLine="true"
+            android:text="@string/untitled"
             android:textColor="@color/on_primary"
             android:textSize="16sp" />
 
         <ImageButton
             android:id="@+id/btnMonospace"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/monospace"
             android:src="@drawable/ic_code"
@@ -47,28 +49,34 @@
 
         <TextView
             android:id="@+id/btnFontDown"
-            android:layout_width="40dp"
+            android:layout_width="48dp"
             android:layout_height="48dp"
+            android:clickable="true"
+            android:contentDescription="@string/font_size_decrease"
+            android:focusable="true"
             android:gravity="center"
-            android:text="A−"
+            android:text="@string/font_down_symbol"
             android:textColor="@color/on_primary"
             android:textSize="15sp"
             android:background="?android:attr/selectableItemBackgroundBorderless" />
 
         <TextView
             android:id="@+id/btnFontUp"
-            android:layout_width="40dp"
+            android:layout_width="48dp"
             android:layout_height="48dp"
+            android:clickable="true"
+            android:contentDescription="@string/font_size_increase"
+            android:focusable="true"
             android:gravity="center"
-            android:text="A+"
+            android:text="@string/font_up_symbol"
             android:textColor="@color/on_primary"
             android:textSize="15sp"
             android:background="?android:attr/selectableItemBackgroundBorderless" />
 
         <ImageButton
             android:id="@+id/btnShare"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/share"
             android:src="@drawable/ic_share"
@@ -100,7 +108,7 @@
         <TextView
             android:id="@+id/btnPagePrev"
             android:layout_width="48dp"
-            android:layout_height="40dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:contentDescription="@string/page_prev"
@@ -122,7 +130,7 @@
         <TextView
             android:id="@+id/btnPageNext"
             android:layout_width="48dp"
-            android:layout_height="40dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:contentDescription="@string/page_next"
