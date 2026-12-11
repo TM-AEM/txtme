@@ -72,8 +72,12 @@
 > succeeded (85/85 JVM tests, lint 0 errors / 12 warnings). Personal-use
 > readiness remains NOT YET VERIFIED.**
 >
+> **Phase 27 verdict: PARTIAL — verified `DraftCoordinator`, `DraftStore`, `PageBuffer`, and recovery state-machine concurrency under deterministic `CountDownLatch` interleavings; fixed `deleteIfMatchesAsync` post-schedule generation check, serialized `REQ_SAVE_COPY` cleanup through `DraftCoordinator.deleteSync`, and suppressed duplicate recovery dialogs during `Save copy` rotation. 109/109 JVM tests, lint 0 errors / 12 warnings, and full debug/release/AAB builds passed; Android device/emulator verification remains deferred and personal-use readiness remains NOT YET VERIFIED.**
+>
+> **Phase 28 verdict: PARTIAL — audited all 12 draft-persistence crash boundaries, introduced a narrow package-private `DraftStore.Ops` fault-injection seam, enforced filename-to-URI hash verification inside `DraftStore.listDrafts()`, and ensured `deleteDraftIfTextMatches()` returns `false` when deletion leaves the draft file on disk. Added 5 deterministic fault-injection tests (114/114 JVM tests, lint 0 errors / 12 warnings, full debug/release/AAB builds passed); filesystem-dependent durability limits (no directory `fsync`, non-universal `renameTo` guarantees) are explicitly documented; Android runtime verification remains deferred and personal-use readiness remains NOT YET VERIFIED.**
+>
 > The Release APK and AAB are **unsigned**. Device verification is **PARTIAL —
-> historical emulator API 30 only (Phase 19–21); Phase 22R–24 runtime checks BLOCKED**.
+> historical emulator API 30 only (Phase 19–21); Phase 22R–28 runtime checks BLOCKED/DEFERRED**.
 > Store assets, privacy-policy publication, and Play declarations require owner
 > action. This document is a preparation record, not a submission approval.
 
@@ -1481,6 +1485,126 @@ above.
 - **Remaining architectural risks:** Edits typed within the 400 ms `draftDebouncer` window prior to `onPause()` still rely on `onPause()`/`saveSyncOnPause()` completing or process surviving 400 ms; external SAF `DocumentsProvider` write atomicity and transient provider latency remain runtime-dependent.
 - **Deferred runtime checks:** Android 12 physical-device tests, real process termination during draft writes, TalkBack runtime verification, live SAF permission revocation and recovery, API 21 runtime testing, clipboard round-trip, Arabic IME search, and `Save copy` runtime behavior remain **UNVERIFIED / DEFERRED**.
 - **Personal-use readiness:** **NOT YET VERIFIED**.
+
+---
+
+## 27. Phase 27 draft coordinator concurrency & recovery state-machine verification (2026-12-10)
+
+**Status: PARTIAL (deterministic concurrency verification, targeted state-machine hardening, 109/109 JVM tests, build, and lint verified; Android device/emulator verification deferred).**
+
+### Baseline and invariant verification
+
+- **Project & isolation:** `txtme` (`com.txtme.app` / namespace `com.txtme.app`) in `/app/applet`; no unrelated projects touched; no `.git` metadata (`Git state: NOT AVAILABLE`); pre-existing `debugConfig` in `app/build.gradle` preserved.
+- **Constraints upheld:** Pure Java, 4 top-level classes (`MainActivity`, `EditorActivity`, `FileStore`, `Prefs`), 0 manifest permissions, 0 network calls, `minSdk 21`, 0 runtime third-party dependencies.
+- **Invariants verified against code & JVM tests:**
+  1. Newer user edits always supersede older pending draft writes (both queue-ordered and multi-threaded `CountDownLatch`-gated interleavings).
+  2. Completed `saveSyncOnPause` / `onSyncSaveSuccess` cannot have a stale async draft resurrected afterward.
+  3. Failed synchronous SAF save (`onSyncSaveFailure`) persists the latest draft synchronously under `guard` and cannot be overwritten by older async tasks or pre-scheduled matching cleanups.
+  4. `deleteDraftIfTextMatches` never deletes a draft whose text changed after the triggering SAF write.
+  5. Paginated edits across multiple pages (`PageBuffer.move` forward/backward + surrogate pairs across `LARGE_PAGE_CHARS`) flush complete content before draft persistence or SAF save.
+  6. Atomic `.tmp` -> `FD.sync()` -> `renameTo(.draft)` replacement preserves any existing valid draft on I/O failure.
+  7. External modifications never silently overwrite user changes (`CONFLICT_EXTERNAL_MODIFIED`, including truncated `> 5 MB` previews).
+  8. Unavailable SAF sources never drop recovered drafts (`SOURCE_UNAVAILABLE` retains draft until `Discard` or `Save copy` completes).
+  9. Drafts stay isolated per URI without cross-URI corruption and tolerate malformed numeric metadata fields or corrupt headers.
+  10. Every destructive recovery action (`Discard`, `Save copy` completion) is explicit and non-silent.
+
+### Confirmed defects fixed
+
+| # | Area | Confirmed defect | Minimal fix |
+| --- | --- | --- | --- |
+| 1 | `EditorActivity.DraftCoordinator.deleteIfMatchesAsync` | Matching async cleanup ran under `guard` without checking whether a newer coordinator event (`onSyncSaveFailure`, `saveAsync`, `deleteSync`, `onSyncSaveSuccess`) bumped `generation` after `deleteIfMatchesAsync` was scheduled, allowing a stale cleanup scheduled for `"v1"` to delete a failure-recovery draft with matching text `"v1"`. | Captured `expectedGen = generation` under `guard` (without bumping `generation` so concurrent newer `saveAsync` tasks are never invalidated) and skipped `deleteDraftIfTextMatches` if `expectedGen != generation` when executed. |
+| 2 | `EditorActivity.onActivityResult` (`REQ_SAVE_COPY`) | Successful `Save copy` deleted the old URI's draft directly through `draftStore.deleteDraft` instead of `draftCoordinator.deleteSync`. | Routed `REQ_SAVE_COPY` cleanup through `draftCoordinator.deleteSync(oldUri.toString())` (with fallback to `draftStore.deleteDraft`) for strict serialization under `guard`. |
+| 3 | `EditorActivity.load()` | Only `SOURCE_UNAVAILABLE` checked `pendingCopyText == null`; `RESTORE_CLEAN` and `CONFLICT_EXTERNAL_MODIFIED` could re-open a recovery dialog behind the system `ACTION_CREATE_DOCUMENT` picker after configuration rotation. | Added `&& pendingCopyText == null` guards to both `RESTORE_CLEAN` and `CONFLICT_EXTERNAL_MODIFIED` dialog launches. |
+
+### Deterministic concurrency & state-machine tests added (`DraftStoreTest.java`, 24 total)
+
+- **Scenario A (`concurrentEditOrderingWithLatchesPreservesLatestDraft`):** Two-thread `CountDownLatch` barrier pausing edit A before `writeIfCurrent` while edit B runs; verifies edit B wins.
+- **Scenario B (`concurrentSyncSaveSuccessBlocksDelayedAsyncResurrectionWithLatches`):** `CountDownLatch`-gated pending async draft released after `onSyncSaveSuccess`; verifies no resurrection.
+- **Scenario C (`concurrentSyncSaveFailurePreservesNewestDraftOverDelayedOlderWrite`):** Delayed older async write released after `onSyncSaveFailure`; verifies newest recoverable draft stays intact.
+- **Scenario D (`staleCleanupScheduledBeforeSyncSaveFailureDoesNotDeleteRecoveryDraft`, `concurrentCleanupAndNewerEditWithLatchesPreservesNewerDraft`):** Proves both `onSyncSaveFailure` and `saveAsync("v2")` remain safe against queued `deleteIfMatchesAsync(uri, "v1")` under barrier interleaving.
+- **Scenario E (`paginatedForwardBackwardEditsAndDraftPersistenceKeepAllContentIntact`):** Multi-page forward/backward `PageBuffer` edits across a surrogate-pair boundary + out-of-order queued draft snapshots; verifies exact full content and intact code point.
+- **Scenario F (`recoveryStateMachineCoversTransitionsAndMalformedMetadata`):** Full `NONE` -> `RESTORE_CLEAN` -> `CONFLICT_EXTERNAL_MODIFIED` -> `SOURCE_UNAVAILABLE` -> `RESTORE_CLEAN` -> `ALREADY_SYNCED` -> `NONE` transitions plus malformed header numbers, empty `baseSha256`, and invalid hex fields.
+- **Scenario G (`multipleDraftsCleanupAndSessionRecreationStayIsolated`):** Multiple drafts across `ALREADY_SYNCED` cleanup, explicit `deleteSync`, and `DraftStore` session recreation.
+
+### Verification, build, and lint evidence
+
+- **Command:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` -> exit code `0` (`BUILD SUCCESSFUL`); `compile_applet` -> `Build succeeded`.
+- **JVM tests:** **109 passed, 0 skipped, 0 failures, 0 errors** (`AccessibilityResourcesTest` 4, `DebouncerTest` 6, `DraftStoreTest` 24, `EditorActivityTest` 8, `FileStoreEdgeTest` 10, `FileStoreTest` 21, `FontAndSharingTest` 4, `IntegrationTest` 5, `SearchPerformanceTest` 2, `SearchTest` 25).
+- **Lint:** **0 errors, 12 warnings** (unchanged baseline warnings).
+- **Manifest & dependencies:** 0 permissions; 0 runtime dependencies (`junit:junit:4.13.2` test-only).
+- **Artifacts:** `app-debug.apk` (`com.txtme.app.debug`, `1.0.0-debug`, signed with `debugConfig`), `app-release-unsigned.apk` (`com.txtme.app`, `1.0.0`, **unsigned**), `app-release.aab` (**unsigned**). Exact post-edit artifact byte sizes and SHA-256 hashes are `NOT AVAILABLE` (stat/hashing shell commands unavailable in container).
+
+### Deferred runtime checks & personal-use readiness
+
+- **Deferred Android runtime verification:** Android 12 physical device, actual OS process kill during draft writes, live SAF revocation/recovery, `Save copy` via `ACTION_CREATE_DOCUMENT`, TalkBack traversal, clipboard cut/copy/paste round-trip, Arabic IME search, API 21 runtime, and real activity recreation/lifecycle transitions remain **UNVERIFIED / DEFERRED**.
+- **Personal-use readiness:** **NOT YET VERIFIED**.
+
+---
+
+## 28. Phase 28 draft persistence crash-consistency & fault-injection verification (2026-12-11)
+
+**Status: PARTIAL (crash-consistency audit, narrow fault-injection coverage, 114/114 JVM tests, build, and lint verified; Android device/emulator verification deferred).**
+
+### Baseline and isolation
+
+- **Project & root:** `txtme` (`com.txtme.app` / namespace `com.txtme.app`) in `/app/applet`; no unrelated projects touched.
+- **Git state:** `NOT AVAILABLE` (`.git` absent in `/app/applet`). Pre-existing `debugConfig` signing configuration in `app/build.gradle` preserved.
+- **Draft format & write sequence:** `<key>.draft` (`key = sha256Hex(uri)`) containing `TXTMEDRAFT1` header (`uri`, `name` hex-encoded, `baseSha256`, `baseModified`, `baseSize`, `savedAt`), `---`, and raw UTF-8 body bytes; written via `<key>.tmp` -> `write(header)` -> `write(body)` -> `flush()` -> `FileDescriptor.sync()` (ignoring `SyncFailedException`) -> `renameTo(<key>.draft)`.
+
+### Crash-consistency threat matrix (12 persistence boundaries)
+
+| # | Boundary | Previous `.draft` survives? | New draft recoverable? | Corrupt/partial artifact mistaken as valid? | Guarantee level |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Before `.tmp` creation (`mkdirs`/URI validation) | **Yes** (`.draft` untouched) | No (not yet written) | **No** | Guaranteed by implementation |
+| 2 | During `.tmp` creation (`openTemp`) | **Yes** | No | **No** (`catch` removes `.tmp`) | Guaranteed (fault-tested in JVM) |
+| 3 | During metadata header write | **Yes** | No | **No** (`.tmp` deleted; even if retained, ignored by `.tmp` extension & missing `---`) | Guaranteed (fault-tested in JVM) |
+| 4 | During draft-body write | **Yes** | No | **No** (`.tmp` cleaned up or ignored by `listDrafts`/`loadDraft`) | Guaranteed (fault-tested in JVM) |
+| 5 | During `flush()` | **Yes** | No | **No** | Guaranteed (fault-tested in JVM) |
+| 6 | During `FileDescriptor.sync()` | **Yes** if non-`SyncFailedException` I/O error; **Replaced** if `SyncFailedException` is tolerated | Only if rename runs after `SyncFailedException` (not power-loss durable without fsync) | **No** | Implementation + filesystem `sync()` semantics |
+| 7 | Before `rename` (`.tmp` complete) | **Yes** | No (stays `.tmp`, not auto-promoted) | **No** | Guaranteed for single-instance; concurrent separate `DraftStore` instances do not share `lock` |
+| 8 | During or immediately after `rename` | **Yes** on `renameTo` `false` / atomic replacement failure | Depends on OS/FS directory-entry completion | Depends on POSIX same-directory atomic replacement in app-private storage | **Filesystem-dependent** (`File.renameTo` is not universally atomic/durable across all Android filesystems/power loss; no directory `fsync`) |
+| 9 | After `rename` before caller observes return | **Replaced** by new `.draft` | **Yes** (for process kill once rename completes in kernel page cache; power loss remains FS/dir-sync dependent) | **No** | Implementation + OS page-cache / FS semantics |
+| 10 | During stale `.tmp` cleanup | **Yes** (never deletes `.draft`) | Old `.draft` stays valid | **No** (`listDrafts` checks `.tmp` deletion cleanly) | Guaranteed (fault-tested in JVM) |
+| 11 | Discovery while incomplete/forged files exist | **Yes** | Valid `.draft` only | **No** (`listDrafts` ignores `.tmp`/non-`.draft` and rejects `.draft` whose filename != `keyForUri(uri).draft`) | Guaranteed (fault-tested in JVM) |
+| 12 | Recovery while metadata malformed/truncated | **Yes** (`.draft` read-only) | Truncated/corrupt/bad-hex rejected (`null`); malformed numeric fields fall back cleanly; empty `baseSha256` forces `CONFLICT_EXTERNAL_MODIFIED` | **No** | Guaranteed (fault-tested in JVM) |
+
+### Defects found and fixed
+
+1. **`DraftStore.listDrafts()` did not verify filename-to-URI hash integrity (`FileStore.java:752–757`):**
+   - While `loadDraft(uri)` checked `uri.equals(draft.uri)`, `listDrafts()` accepted any `.draft` file whose internal header parsed. A forged, misplaced, or renamed `.draft` file could surface under `d.uri` in `MainActivity` even when `loadDraft(d.uri)` pointed to a different file hash.
+   - **Fix:** Enforced `(keyForUri(d.uri) + DRAFT_EXT).equals(name)` inside `listDrafts()`.
+2. **`DraftStore.deleteDraftIfTextMatches()` reported `true` even when file deletion failed (`FileStore.java:782–794`):**
+   - `deleteDraftIfTextMatches` returned `true` without checking whether `target` actually disappeared from disk.
+   - **Fix:** Returned `!draftFile(uri).exists()` under `lock` so failed cleanup returns `false` while leaving the draft intact for subsequent recovery.
+3. **Deterministic fault-injection seam (`DraftStore.Ops`, `FileStore.java:617–663`):**
+   - Added a narrow package-private 4-method `Ops` interface (`openTemp`, `sync`, `rename`, `delete`) inside `DraftStore` so JVM tests can deterministically fail every disk boundary without timing sleeps or altering release behavior.
+
+### Remaining crash-consistency limitations
+
+- **Parent directory `fsync` & `renameTo` semantics:** Android `java.io.File.renameTo` returns only a boolean without errno detail and does not `fsync` the parent `drafts/` directory (`minSdk 21` `FileOutputStream` cannot `fsync` a directory fd). While POSIX same-directory rename on internal storage (`ext4`/`f2fs`) protects `.draft` against mid-write process kills, OS power-loss durability of directory updates remains dependent on underlying Android filesystem/mount barriers.
+- **Cross-instance lock scope:** `DraftStore.lock` synchronizes per `DraftStore` instance rather than globally by directory path (`MainActivity` and `EditorActivity` construct separate instances; normal Activity lifecycle transitions serialize `EditorActivity.onPause()` before `MainActivity.onResume()`, whereas split-screen simultaneous access across both activities is not cross-locked).
+- **Header size limit:** `MAX_HEADER_BYTES = 16 * 1024`; headers exceeding 16 KB (only possible with unusually massive >8 KB URIs/names due to hex expansion) would fail header parsing and return `null`.
+
+### Fault-injection & regression evidence
+
+- **Tests added (`DraftStoreTest.java`, 29 total tests):**
+  - `faultInjectionTempCreationAndHeaderWriteFailurePreservePreviousDraft`
+  - `faultInjectionBodyWriteAndFlushFailurePreservePreviousDraft`
+  - `faultInjectionSyncBehaviorAndRenameFailurePreserveValidDraft`
+  - `incompleteTempFilesAndCleanupFailuresNeverLoseOrFabricateDrafts`
+  - `forgedFilenameInvalidArtifactsAndEmptyDraftAreHandledSafely`
+- **Command:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` -> exit code `0` (`BUILD SUCCESSFUL`); `compile_applet` -> `Build succeeded`.
+- **JVM tests:** **114 passed, 0 skipped, 0 failures, 0 errors** (`AccessibilityResourcesTest` 4, `DebouncerTest` 6, `DraftStoreTest` 29, `EditorActivityTest` 8, `FileStoreEdgeTest` 10, `FileStoreTest` 21, `FontAndSharingTest` 4, `IntegrationTest` 5, `SearchPerformanceTest` 2, `SearchTest` 25).
+- **Lint:** **0 errors, 12 warnings** (unchanged pre-existing baseline warnings).
+- **Manifest & dependencies:** 0 manifest permissions (no `INTERNET`), 0 runtime third-party dependencies (`junit:junit:4.13.2` test-only), `minSdk 21`, `targetSdk 36`, `debugConfig` intact, release APK/AAB unsigned.
+- **Artifacts:** `output-metadata.json` verified for `app-debug.apk` (`com.txtme.app.debug`, `1.0.0-debug`) and `app-release-unsigned.apk` (`com.txtme.app`, `1.0.0`, unsigned), plus `bundleRelease`; exact APK/AAB byte sizes and SHA-256 hashes are `NOT AVAILABLE` (binary outputs not exposed by container file listing and stat/hash shell commands unavailable).
+
+### Deferred runtime checks & personal-use readiness
+
+- **Deferred Android runtime checks:** Android 12 physical-device testing, emulator installation/runtime verification, actual Android OS process kill during draft writes, live SAF permission revocation, `Save copy` via system document picker, TalkBack runtime traversal, clipboard round-trip, Arabic IME search, and API 21 runtime testing.
+- **Personal-use readiness:** **NOT YET VERIFIED**.
+
+
 
 
 

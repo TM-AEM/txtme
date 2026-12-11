@@ -256,10 +256,10 @@ public class EditorActivity extends Activity {
                 baseTextSha256 = FileStore.sha256Hex(loaded.text);
                 applyLoadedDocument(loaded.text, needsPaging, oversized, loaded.truncated);
                 if (evaluation.action == FileStore.RecoveryAction.RESTORE_CLEAN
-                        && evaluation.draft != null) {
+                        && evaluation.draft != null && pendingCopyText == null) {
                     showCleanRestoreDialog(evaluation.draft, loaded.text, oversized);
                 } else if (evaluation.action == FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED
-                        && evaluation.draft != null) {
+                        && evaluation.draft != null && pendingCopyText == null) {
                     showConflictDialog(evaluation.draft, loaded.text, oversized);
                 }
             });
@@ -833,8 +833,12 @@ public class EditorActivity extends Activity {
                     // Reported below; retain original draft.
                 }
                 final boolean success = ok;
-                if (success && oldUri != null && draftStore != null) {
-                    draftStore.deleteDraft(oldUri.toString());
+                if (success && oldUri != null) {
+                    if (draftCoordinator != null) {
+                        draftCoordinator.deleteSync(oldUri.toString());
+                    } else if (draftStore != null) {
+                        draftStore.deleteDraft(oldUri.toString());
+                    }
                 }
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) {
@@ -1057,9 +1061,16 @@ public class EditorActivity extends Activity {
             if (uri == null || uri.isEmpty()) {
                 return;
             }
+            final int expectedGen;
+            synchronized (guard) {
+                expectedGen = generation;
+            }
             try {
                 executor.execute(() -> {
                     synchronized (guard) {
+                        if (expectedGen != generation) {
+                            return;
+                        }
                         store.deleteDraftIfTextMatches(uri, savedText);
                     }
                 });

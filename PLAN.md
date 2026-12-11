@@ -1,7 +1,7 @@
 # خطة تطبيق txtme — الخطة المكتملة
 
-> **آخر تحديث:** 2026-12-10
-> **الحالة العامة:** 🟨 قيد التنفيذ — المرحلة 24 محجوبة عن التشغيل الفعلي (بلا ADB أو محاكي `txtme-api30` أو TalkBack أو API 21 أو جهاز فعلي في حاوية AI Studio Build)؛ البناء الكامل واختبارات JVM (85/85) وLint (0 أخطاء / 12 تحذيرًا) مؤكدة، والجاهزية الشخصية **NOT YET VERIFIED**
+> **آخر تحديث:** 2026-12-11
+> **الحالة العامة:** 🟨 قيد التنفيذ — المرحلة 28 (تدقيق اتساق التحطم وحقن الأعطال لحفظ المسودات) مكتملة على مستوى الكود واختبارات JVM (114/114، البناء/Lint 0 أخطاء / 12 تحذيرًا)؛ التحقق الفعلي على Android والجهاز/المحاكي وموت العملية ما زال مؤجّلًا، والجاهزية الشخصية **NOT YET VERIFIED**
 
 هذا المستند هو الخطة الرسمية لتطبيق **txtme**. يبدأ بالخطة المبدئية ثم يوسّعها إلى خطة
 مكتملة مقسّمة إلى مراحل وأقسام، ولكل قسم مهام ومعايير قبول وحالة يتم تحديثها عند
@@ -1194,6 +1194,8 @@ txtme/
 | TXTME-PHASE-24 | التحقق الفعلي على أندرويد وتدقيق الوصول | ⚠️ BLOCKED للتشغيل الفعلي (بلا ADB/محاكي/جهاز/TalkBack) — 85/85 JVM وLint 0/12 مؤكدة |
 | TXTME-PHASE-25 | استرداد المسودات المتين وحماية البيانات عند موت العملية | 🟨 PARTIAL — تنفيذ `FileStore.DraftStore` + `EditorActivity` + `MainActivity`؛ 93/93 JVM وLint 0/12؛ التحقق على الجهاز/المحاكي مؤجّل |
 | TXTME-PHASE-26 | تدقيق مستقل وتقوية موثوقية استرداد المسودات | 🟨 PARTIAL — إصلاح 5 عيوب (سباق `saveSyncOnPause`، حفظ الفشل التزامني، معاينة >5MB المبتورة، حراسة `resumed`، وتنظيف `.tmp`)؛ 101/101 JVM وLint 0/12؛ تشغيل Android مؤجّل |
+| TXTME-PHASE-27 | تحقق تزامن منسق المسودات وآلة حالات الاسترداد | 🟨 PARTIAL — حراسة `deleteIfMatchesAsync` بالجيل `expectedGen == generation`، وتوحيد حذف `REQ_SAVE_COPY`، وحراسة `pendingCopyText == null`؛ +8 اختبارات `CountDownLatch`/حالات (`109/109`) وLint 0/12؛ تشغيل Android مؤجّل |
+| TXTME-PHASE-28 | تدقيق اتساق التحطم وحقن الأعطال لحفظ المسودات | 🟨 PARTIAL — واجهة `DraftStore.Ops` لحقن الأعطال، والتحقق من تطابق اسم `.draft` مع بصمة `uri` في `listDrafts()`، ودقة عودة `deleteDraftIfTextMatches()` عند فشل الحذف؛ +5 اختبارات أعطال حتمية (`114/114`) وLint 0/12؛ تشغيل Android مؤجّل |
 | 6 | التكامل مع التطبيقات | 🟨 مكتمل التنفيذ — تحقق الجهاز معلّق |
 | 7 | البناء والتحسين | 🟨 مكتمل التدقيق — Notion غير متاح |
 | 8 | الجودة والاختبار | 🟨 مكتمل التدقيق — جهاز/Notion معلّق |
@@ -1247,6 +1249,8 @@ txtme/
 | 2026-12-10 | TASK TXTME-PHASE-24 (التحقق الفعلي على أندرويد): فشل استعادة التشغيل الفعلي لعدم توفر ADB أو محاكي `txtme-api30`/API 21 أو جهاز فعلي أو TalkBack في حاوية AI Studio Build؛ لا تعديل على كود التطبيق/الاختبار؛ البناء الكامل و85/85 اختبارًا وlint 0/12 مؤكدة؛ الأحجام وSHA-256 غير مقاسة (`NOT TESTED`)؛ الجاهزية **NOT YET VERIFIED** |
 | 2026-12-10 | TASK TXTME-PHASE-25 (استرداد المسودات المتين): مسودات ذرّية محلية داخل `filesDir/drafts` (`FileStore.DraftStore`) مع debounce 400ms خلفي ودمج الصفحات وفحص تعارض التعديل الخارجي وفقدان مصدر SAF واستئناف `MainActivity`؛ 93/93 اختبارًا (+8 `DraftStoreTest`)، lint 0 أخطاء / 12 تحذيرًا، بناء debug/release/AAB ناجح؛ تحقق الجهاز/موت العملية الفعلي مؤجّل؛ الجاهزية **NOT YET VERIFIED** |
 | 2026-12-10 | TASK TXTME-PHASE-26 (تدقيق مستقل لاسترداد المسودات): استخراج `EditorActivity.DraftCoordinator` وإصلاح سباق `saveSyncOnPause` وحفظ الفشل التزامني ومعاينة >5MB المبتورة وحراسة `MainActivity.resumed` وتنظيف `.tmp` اليتيمة؛ 101/101 اختبارًا (+8 `DraftStoreTest`)، lint 0 أخطاء / 12 تحذيرًا، بناء debug/release/AAB ناجح؛ التحقق على الجهاز/المحاكي مؤجّل؛ الجاهزية **NOT YET VERIFIED** |
+| 2026-12-10 | TASK TXTME-PHASE-27 (تزامن منسق المسودات وآلة حالات الاسترداد): حراسة `deleteIfMatchesAsync` ضد أجيال لاحقة دون رفع `generation`، وتمرير حذف `REQ_SAVE_COPY` عبر `draftCoordinator.deleteSync`، وحراسة `pendingCopyText == null` لـ `RESTORE_CLEAN`/`CONFLICT_EXTERNAL_MODIFIED`؛ +8 اختبارات حتمية (`CountDownLatch` متعدد الخيوط، صفحات/surrogates ذهابًا وإيابًا، انتقالات الحالة كاملة، تعدد المسودات): 109/109 اختبارًا، lint 0/12، بناء debug/release/AAB ناجح؛ التحقق على Android مؤجّل؛ الجاهزية **NOT YET VERIFIED** |
+| 2026-12-11 | TASK TXTME-PHASE-28 (اتساق التحطم وحقن الأعطال لحفظ المسودات): تدقيق 12 حدًّا في `FileStore.DraftStore`، وإضافة `DraftStore.Ops` الضيقة، وتطابق اسم `.draft` مع بصمة URI داخل `listDrafts()`، والتحقق من بقاء الملف قبل إرجاع `true` في `deleteDraftIfTextMatches()`؛ +5 اختبارات حقن أعطال حتمية (114/114 اختبارًا، lint 0/12، بناء debug/release/AAB ناجح)؛ قيود `renameTo` والدليل موثقة؛ التحقق على Android مؤجّل؛ الجاهزية **NOT YET VERIFIED** |
 
 ---
 

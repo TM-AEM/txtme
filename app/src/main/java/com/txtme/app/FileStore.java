@@ -614,11 +614,51 @@ final class FileStore {
         private static final String TMP_EXT = ".tmp";
         private static final int MAX_HEADER_BYTES = 16 * 1024;
 
+        interface Ops {
+            OutputStream openTemp(File tmp) throws IOException;
+
+            void sync(OutputStream out) throws IOException;
+
+            boolean rename(File from, File to);
+
+            boolean delete(File file);
+        }
+
+        private static final Ops DEFAULT_OPS = new Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) throws IOException {
+                if (out instanceof FileOutputStream) {
+                    ((FileOutputStream) out).getFD().sync();
+                }
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        };
+
         private final File dir;
+        private final Ops ops;
         private final Object lock = new Object();
 
         DraftStore(File dir) {
+            this(dir, DEFAULT_OPS);
+        }
+
+        DraftStore(File dir, Ops ops) {
             this.dir = dir;
+            this.ops = ops == null ? DEFAULT_OPS : ops;
         }
 
         String keyForUri(String uri) {
@@ -653,22 +693,22 @@ final class FileStore {
                 File target = new File(dir, key + DRAFT_EXT);
                 File tmp = new File(dir, key + TMP_EXT);
                 try {
-                    try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    try (OutputStream out = ops.openTemp(tmp)) {
                         out.write(headerBytes);
                         out.write(bodyBytes);
                         out.flush();
                         try {
-                            out.getFD().sync();
+                            ops.sync(out);
                         } catch (SyncFailedException ignored) {
-                            // Filesystem may not support fsync; proceed with atomic rename.
+                            // Filesystem may not support fsync; proceed with rename.
                         }
                     }
-                    if (!tmp.renameTo(target)) {
+                    if (!ops.rename(tmp, target)) {
                         throw new IOException("Could not replace draft file");
                     }
                 } catch (IOException | RuntimeException e) {
                     if (tmp.isFile()) {
-                        tmp.delete();
+                        ops.delete(tmp);
                     }
                     if (e instanceof IOException) {
                         throw (IOException) e;
@@ -711,10 +751,10 @@ final class FileStore {
                     }
                     String name = f.getName();
                     if (name.endsWith(TMP_EXT)) {
-                        f.delete();
+                        ops.delete(f);
                     } else if (name.endsWith(DRAFT_EXT)) {
                         Draft d = readDraftFile(f);
-                        if (d != null) {
+                        if (d != null && (keyForUri(d.uri) + DRAFT_EXT).equals(name)) {
                             out.add(d);
                         }
                     }
@@ -732,11 +772,11 @@ final class FileStore {
                 String key = keyForUri(uri);
                 File target = new File(dir, key + DRAFT_EXT);
                 if (target.isFile()) {
-                    target.delete();
+                    ops.delete(target);
                 }
                 File tmp = new File(dir, key + TMP_EXT);
                 if (tmp.isFile()) {
-                    tmp.delete();
+                    ops.delete(tmp);
                 }
             }
         }
@@ -752,7 +792,7 @@ final class FileStore {
                     return false;
                 }
                 deleteDraft(uri);
-                return true;
+                return !draftFile(uri).exists();
             }
         }
 
