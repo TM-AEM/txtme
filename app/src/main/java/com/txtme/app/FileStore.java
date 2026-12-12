@@ -18,12 +18,19 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.SyncFailedException;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -550,20 +557,44 @@ final class FileStore {
         return bytesToHex((text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
     }
 
+    private static int hexDigit(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
+    }
+
+    private static String decodeStrictUtf8(byte[] bytes, int offset, int length) {
+        try {
+            CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+            return decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
     private static String hexToString(String hex) {
         if (hex == null || (hex.length() & 1) != 0) {
             return null;
         }
         byte[] bytes = new byte[hex.length() / 2];
         for (int i = 0; i < bytes.length; i++) {
-            int hi = Character.digit(hex.charAt(i * 2), 16);
-            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            int hi = hexDigit(hex.charAt(i * 2));
+            int lo = hexDigit(hex.charAt(i * 2 + 1));
             if (hi < 0 || lo < 0) {
                 return null;
             }
             bytes[i] = (byte) ((hi << 4) | lo);
         }
-        return new String(bytes, StandardCharsets.UTF_8);
+        return decodeStrictUtf8(bytes, 0, bytes.length);
     }
 
     static final class Draft {
@@ -612,7 +643,80 @@ final class FileStore {
         private static final String HEADER_END = "---";
         private static final String DRAFT_EXT = ".draft";
         private static final String TMP_EXT = ".tmp";
-        private static final int MAX_HEADER_BYTES = 16 * 1024;
+        static final int MAX_HEADER_BYTES = 16 * 1024;
+        static final long MAX_DRAFT_BYTES = 16L * 1024L * 1024L;
+        private static final Map<String, WeakReference<DirState>> DIR_STATES = new HashMap<>();
+
+        private static final class DirState {
+            final Object dirLock = new Object();
+            final Map<String, Integer> activeTmps = new HashMap<>();
+            final Map<String, WeakReference<Object>> uriLocks = new HashMap<>();
+
+            Object lockForKey(String key) {
+                synchronized (uriLocks) {
+                    Iterator<Map.Entry<String, WeakReference<Object>>> it =
+                            uriLocks.entrySet().iterator();
+                    while (it.hasNext()) {
+                        if (it.next().getValue().get() == null) {
+                            it.remove();
+                        }
+                    }
+                    WeakReference<Object> ref = uriLocks.get(key);
+                    Object existing = ref == null ? null : ref.get();
+                    if (existing != null) {
+                        return existing;
+                    }
+                    Object created = new Object();
+                    uriLocks.put(key, new WeakReference<>(created));
+                    return created;
+                }
+            }
+
+            void unmarkTempActive(String tmpName) {
+                synchronized (dirLock) {
+                    Integer count = activeTmps.get(tmpName);
+                    if (count == null || count <= 1) {
+                        activeTmps.remove(tmpName);
+                    } else {
+                        activeTmps.put(tmpName, count - 1);
+                    }
+                }
+            }
+
+            boolean isTempActive(String tmpName) {
+                Integer count = activeTmps.get(tmpName);
+                return count != null && count > 0;
+            }
+        }
+
+        private static DirState dirStateFor(File dir) {
+            if (dir == null) {
+                return new DirState();
+            }
+            String key;
+            try {
+                key = dir.getCanonicalPath();
+            } catch (IOException e) {
+                key = dir.getAbsolutePath();
+            }
+            synchronized (DIR_STATES) {
+                Iterator<Map.Entry<String, WeakReference<DirState>>> it =
+                        DIR_STATES.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (it.next().getValue().get() == null) {
+                        it.remove();
+                    }
+                }
+                WeakReference<DirState> ref = DIR_STATES.get(key);
+                DirState existing = ref == null ? null : ref.get();
+                if (existing != null) {
+                    return existing;
+                }
+                DirState created = new DirState();
+                DIR_STATES.put(key, new WeakReference<>(created));
+                return created;
+            }
+        }
 
         interface Ops {
             OutputStream openTemp(File tmp) throws IOException;
@@ -650,7 +754,7 @@ final class FileStore {
 
         private final File dir;
         private final Ops ops;
-        private final Object lock = new Object();
+        private final DirState state;
 
         DraftStore(File dir) {
             this(dir, DEFAULT_OPS);
@@ -659,6 +763,7 @@ final class FileStore {
         DraftStore(File dir, Ops ops) {
             this.dir = dir;
             this.ops = ops == null ? DEFAULT_OPS : ops;
+            this.state = dirStateFor(dir);
         }
 
         String keyForUri(String uri) {
@@ -686,12 +791,18 @@ final class FileStore {
             byte[] headerBytes = header.toString().getBytes(StandardCharsets.UTF_8);
             byte[] bodyBytes = encodeUtf8(draft.text);
 
-            synchronized (lock) {
-                if (!dir.exists() && !dir.mkdirs()) {
-                    throw new IOException("Could not create drafts directory");
-                }
+            Object uriLock = state.lockForKey(key);
+            synchronized (uriLock) {
+                String tmpName = key + TMP_EXT;
                 File target = new File(dir, key + DRAFT_EXT);
-                File tmp = new File(dir, key + TMP_EXT);
+                File tmp = new File(dir, tmpName);
+                synchronized (state.dirLock) {
+                    if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+                        throw new IOException("Could not create drafts directory");
+                    }
+                    Integer count = state.activeTmps.get(tmpName);
+                    state.activeTmps.put(tmpName, count == null ? 1 : count + 1);
+                }
                 try {
                     try (OutputStream out = ops.openTemp(tmp)) {
                         out.write(headerBytes);
@@ -714,6 +825,8 @@ final class FileStore {
                         throw (IOException) e;
                     }
                     throw new IOException("Draft write failed", e);
+                } finally {
+                    state.unmarkTempActive(tmpName);
                 }
             }
         }
@@ -722,8 +835,9 @@ final class FileStore {
             if (uri == null || uri.isEmpty()) {
                 return null;
             }
-            synchronized (lock) {
-                File target = draftFile(uri);
+            String key = keyForUri(uri);
+            synchronized (state.lockForKey(key)) {
+                File target = new File(dir, key + DRAFT_EXT);
                 if (!target.isFile()) {
                     return null;
                 }
@@ -736,14 +850,14 @@ final class FileStore {
         }
 
         List<Draft> listDrafts() {
-            synchronized (lock) {
-                List<Draft> out = new ArrayList<>();
+            List<File> candidateDrafts = new ArrayList<>();
+            synchronized (state.dirLock) {
                 if (!dir.isDirectory()) {
-                    return out;
+                    return new ArrayList<>();
                 }
                 File[] files = dir.listFiles();
                 if (files == null) {
-                    return out;
+                    return new ArrayList<>();
                 }
                 for (File f : files) {
                     if (!f.isFile()) {
@@ -751,25 +865,35 @@ final class FileStore {
                     }
                     String name = f.getName();
                     if (name.endsWith(TMP_EXT)) {
-                        ops.delete(f);
-                    } else if (name.endsWith(DRAFT_EXT)) {
-                        Draft d = readDraftFile(f);
-                        if (d != null && (keyForUri(d.uri) + DRAFT_EXT).equals(name)) {
-                            out.add(d);
+                        if (!state.isTempActive(name)) {
+                            ops.delete(f);
                         }
+                    } else if (name.endsWith(DRAFT_EXT)) {
+                        candidateDrafts.add(f);
                     }
                 }
-                Collections.sort(out, (a, b) -> Long.compare(b.savedAt, a.savedAt));
-                return out;
             }
+            List<Draft> out = new ArrayList<>();
+            for (File f : candidateDrafts) {
+                if (!f.isFile()) {
+                    continue;
+                }
+                String name = f.getName();
+                Draft d = readDraftFile(f);
+                if (d != null && (keyForUri(d.uri) + DRAFT_EXT).equals(name)) {
+                    out.add(d);
+                }
+            }
+            Collections.sort(out, (a, b) -> Long.compare(b.savedAt, a.savedAt));
+            return out;
         }
 
         void deleteDraft(String uri) {
             if (uri == null || uri.isEmpty()) {
                 return;
             }
-            synchronized (lock) {
-                String key = keyForUri(uri);
+            String key = keyForUri(uri);
+            synchronized (state.lockForKey(key)) {
                 File target = new File(dir, key + DRAFT_EXT);
                 if (target.isFile()) {
                     ops.delete(target);
@@ -786,7 +910,8 @@ final class FileStore {
                 return false;
             }
             String expected = savedText == null ? "" : savedText;
-            synchronized (lock) {
+            String key = keyForUri(uri);
+            synchronized (state.lockForKey(key)) {
                 Draft existing = loadDraft(uri);
                 if (existing == null || !Objects.equals(existing.text, expected)) {
                     return false;
@@ -831,19 +956,13 @@ final class FileStore {
         }
 
         private static Draft readDraftFile(File file) {
-            byte[] all;
-            try (FileInputStream in = new FileInputStream(file)) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    bos.write(buf, 0, n);
-                }
-                all = bos.toByteArray();
-            } catch (IOException e) {
+            long fileLen = file.length();
+            if (fileLen <= 0L || fileLen > MAX_DRAFT_BYTES) {
                 return null;
             }
-
+            byte[] headerBuf = new byte[MAX_HEADER_BYTES];
+            int headerRead = 0;
+            boolean hitEof = false;
             int pos = 0;
             String magic = null;
             String uri = null;
@@ -853,61 +972,133 @@ final class FileStore {
             long baseSize = -1L;
             long savedAt = 0L;
             boolean headerEnded = false;
+            boolean seenUri = false;
+            boolean seenName = false;
+            boolean seenBaseSha256 = false;
+            boolean seenBaseModified = false;
+            boolean seenBaseSize = false;
+            boolean seenSavedAt = false;
 
-            while (pos < all.length && pos < MAX_HEADER_BYTES) {
-                int nl = -1;
-                for (int i = pos; i < all.length && i < MAX_HEADER_BYTES; i++) {
-                    if (all[i] == '\n') {
-                        nl = i;
+            try (FileInputStream in = new FileInputStream(file)) {
+                while (headerRead < MAX_HEADER_BYTES) {
+                    int n = in.read(headerBuf, headerRead, MAX_HEADER_BYTES - headerRead);
+                    if (n == -1) {
+                        hitEof = true;
                         break;
                     }
+                    headerRead += n;
                 }
-                if (nl < 0) {
+                while (pos < headerRead) {
+                    int nl = -1;
+                    for (int i = pos; i < headerRead; i++) {
+                        if (headerBuf[i] == '\n') {
+                            nl = i;
+                            break;
+                        }
+                    }
+                    if (nl < 0) {
+                        return null;
+                    }
+                    String line = decodeStrictUtf8(headerBuf, pos, nl - pos);
+                    if (line == null) {
+                        return null;
+                    }
+                    pos = nl + 1;
+                    if (magic == null) {
+                        if (!HEADER_MAGIC.equals(line)) {
+                            return null;
+                        }
+                        magic = line;
+                        continue;
+                    }
+                    if (HEADER_END.equals(line)) {
+                        headerEnded = true;
+                        break;
+                    }
+                    int eq = line.indexOf('=');
+                    if (eq <= 0) {
+                        continue;
+                    }
+                    String k = line.substring(0, eq);
+                    String v = line.substring(eq + 1);
+                    if ("uri".equals(k)) {
+                        if (seenUri) {
+                            return null;
+                        }
+                        String decoded = hexToString(v);
+                        if (decoded == null) {
+                            return null;
+                        }
+                        uri = decoded;
+                        seenUri = true;
+                    } else if ("name".equals(k)) {
+                        if (seenName) {
+                            return null;
+                        }
+                        String decoded = hexToString(v);
+                        if (decoded == null) {
+                            return null;
+                        }
+                        name = decoded;
+                        seenName = true;
+                    } else if ("baseSha256".equals(k)) {
+                        if (seenBaseSha256) {
+                            return null;
+                        }
+                        baseSha256 = v;
+                        seenBaseSha256 = true;
+                    } else if ("baseModified".equals(k)) {
+                        if (seenBaseModified) {
+                            return null;
+                        }
+                        baseModified = parseLongOrDefault(v, -1L);
+                        seenBaseModified = true;
+                    } else if ("baseSize".equals(k)) {
+                        if (seenBaseSize) {
+                            return null;
+                        }
+                        baseSize = parseLongOrDefault(v, -1L);
+                        seenBaseSize = true;
+                    } else if ("savedAt".equals(k)) {
+                        if (seenSavedAt) {
+                            return null;
+                        }
+                        savedAt = parseLongOrDefault(v, 0L);
+                        seenSavedAt = true;
+                    }
+                }
+                if (!headerEnded || uri == null || uri.isEmpty()) {
                     return null;
                 }
-                String line = new String(all, pos, nl - pos, StandardCharsets.UTF_8);
-                pos = nl + 1;
-                if (magic == null) {
-                    if (!HEADER_MAGIC.equals(line)) {
-                        return null;
+                String body;
+                if (hitEof) {
+                    body = decodeStrictUtf8(headerBuf, pos, headerRead - pos);
+                } else {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    int initialBody = headerRead - pos;
+                    if (initialBody > 0) {
+                        bos.write(headerBuf, pos, initialBody);
                     }
-                    magic = line;
-                    continue;
-                }
-                if (HEADER_END.equals(line)) {
-                    headerEnded = true;
-                    break;
-                }
-                int eq = line.indexOf('=');
-                if (eq <= 0) {
-                    continue;
-                }
-                String k = line.substring(0, eq);
-                String v = line.substring(eq + 1);
-                if ("uri".equals(k)) {
-                    uri = hexToString(v);
-                } else if ("name".equals(k)) {
-                    String decoded = hexToString(v);
-                    if (decoded == null) {
-                        return null;
+                    long totalRead = headerRead;
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        totalRead += n;
+                        if (totalRead > MAX_DRAFT_BYTES) {
+                            return null;
+                        }
+                        bos.write(buf, 0, n);
                     }
-                    name = decoded;
-                } else if ("baseSha256".equals(k)) {
-                    baseSha256 = v;
-                } else if ("baseModified".equals(k)) {
-                    baseModified = parseLongOrDefault(v, -1L);
-                } else if ("baseSize".equals(k)) {
-                    baseSize = parseLongOrDefault(v, -1L);
-                } else if ("savedAt".equals(k)) {
-                    savedAt = parseLongOrDefault(v, 0L);
+                    byte[] bodyBytes = bos.toByteArray();
+                    body = decodeStrictUtf8(bodyBytes, 0, bodyBytes.length);
                 }
-            }
-
-            if (!headerEnded || uri == null || uri.isEmpty()) {
+                if (body == null) {
+                    return null;
+                }
+                return new Draft(uri, name, baseSha256, baseModified, baseSize, savedAt, body);
+            } catch (IOException e) {
                 return null;
             }
-            String body = new String(all, pos, all.length - pos, StandardCharsets.UTF_8);
-            return new Draft(uri, name, baseSha256, baseModified, baseSize, savedAt, body);
         }
 
         private static long parseLongOrDefault(String value, long fallback) {

@@ -16,11 +16,13 @@ import java.io.FileOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.io.SyncFailedException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1151,5 +1153,2109 @@ public class DraftStoreTest {
         assertEquals(1, discovered.size());
         assertEquals(realUri, discovered.get(0).uri);
         assertNull(store.loadDraft(wrongUri));
+    }
+
+    private static void awaitBlocked(Thread thread) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.getState() != Thread.State.BLOCKED) {
+            if (System.nanoTime() >= deadline) {
+                fail("Timed out waiting for thread to block on lock; state=" + thread.getState());
+            }
+            Thread.yield();
+        }
+    }
+
+    @Test
+    public void crossInstanceConcurrentDifferentUrisPreserveIsolationAndDirCreation()
+            throws Exception {
+        File dir = new File(temp.getRoot(), "nested_cross/drafts");
+        assertFalse(dir.exists());
+
+        CountDownLatch store1InWrite = new CountDownLatch(1);
+        CountDownLatch releaseStore1 = new CountDownLatch(1);
+        FileStore.DraftStore store1 = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                store1InWrite.countDown();
+                try {
+                    assertTrue(releaseStore1.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) throws IOException {
+                if (out instanceof FileOutputStream) {
+                    ((FileOutputStream) out).getFD().sync();
+                }
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        });
+        // Non-canonical path alias targeting the same directory.
+        FileStore.DraftStore store2 = new FileStore.DraftStore(new File(dir, "."));
+
+        String uriA = "content://example/doc/cross_a.txt";
+        String uriB = "content://example/doc/cross_b.txt";
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> writeA = pool.submit(() -> {
+                try {
+                    store1.saveDraft(new FileStore.Draft(
+                            uriA, "cross_a.txt", FileStore.sha256Hex("baseA"),
+                            10L, 5L, 100L, "draft A عربي"));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertTrue(store1InWrite.await(5, TimeUnit.SECONDS));
+
+            // Different URI on another DraftStore completes while uriA is paused mid-write.
+            Future<?> writeB = pool.submit(() -> {
+                try {
+                    store2.saveDraft(new FileStore.Draft(
+                            uriB, "cross_b.txt", FileStore.sha256Hex("baseB"),
+                            20L, 5L, 200L, "draft B"));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            writeB.get(5, TimeUnit.SECONDS);
+
+            releaseStore1.countDown();
+            writeA.get(5, TimeUnit.SECONDS);
+
+            FileStore.DraftStore reader = new FileStore.DraftStore(dir);
+            FileStore.Draft a = reader.loadDraft(uriA);
+            FileStore.Draft b = reader.loadDraft(uriB);
+            assertNotNull(a);
+            assertNotNull(b);
+            assertEquals("draft A عربي", a.text);
+            assertEquals("cross_a.txt", a.displayName);
+            assertEquals(100L, a.savedAt);
+            assertEquals("draft B", b.text);
+            assertEquals("cross_b.txt", b.displayName);
+            assertEquals(200L, b.savedAt);
+            assertEquals(2, reader.listDrafts().size());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void crossInstanceSameUriConcurrentWritesDoNotCorruptTempOrDraft() throws Exception {
+        File dir = temp.newFolder("cross_same_uri");
+        String uri = "content://example/doc/shared.txt";
+
+        CountDownLatch store1InTemp = new CountDownLatch(1);
+        CountDownLatch releaseStore1 = new CountDownLatch(1);
+        AtomicBoolean store1Finished = new AtomicBoolean(false);
+        AtomicBoolean store2Finished = new AtomicBoolean(false);
+        AtomicReference<Throwable> error1 = new AtomicReference<>();
+        AtomicReference<Throwable> error2 = new AtomicReference<>();
+
+        FileStore.DraftStore store1 = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                FileOutputStream fos = new FileOutputStream(tmp);
+                return new FilterOutputStream(fos) {
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        fos.write(b, off, len);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        fos.close();
+                        store1InTemp.countDown();
+                        try {
+                            assertTrue(releaseStore1.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("Interrupted", e);
+                        }
+                    }
+                };
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+
+        FileStore.DraftStore store2 = new FileStore.DraftStore(new File(dir, "."), delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                assertTrue("store2 opened .tmp concurrently before store1 finished", store1Finished.get());
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+
+        Thread t1 = new Thread(() -> {
+            try {
+                store1.saveDraft(new FileStore.Draft(
+                        uri, "shared.txt", FileStore.sha256Hex("base"), 10L, 4L, 100L, "first write"));
+                store1Finished.set(true);
+            } catch (Throwable t) {
+                error1.set(t);
+            }
+        });
+        Thread t2 = new Thread(() -> {
+            try {
+                store2.saveDraft(new FileStore.Draft(
+                        uri, "shared.txt", FileStore.sha256Hex("base"), 10L, 4L, 200L, "second write"));
+                store2Finished.set(true);
+            } catch (Throwable t) {
+                error2.set(t);
+            }
+        });
+
+        t1.start();
+        assertTrue(store1InTemp.await(5, TimeUnit.SECONDS));
+        t2.start();
+        awaitBlocked(t2);
+        assertFalse(store2Finished.get());
+
+        releaseStore1.countDown();
+        t1.join(5000);
+        t2.join(5000);
+
+        assertNull(error1.get());
+        assertNull(error2.get());
+        assertTrue(store1Finished.get());
+        assertTrue(store2Finished.get());
+        assertFalse(new File(dir, store1.keyForUri(uri) + ".tmp").exists());
+
+        FileStore.Draft loaded = new FileStore.DraftStore(dir).loadDraft(uri);
+        assertNotNull(loaded);
+        assertEquals("second write", loaded.text);
+        assertEquals(200L, loaded.savedAt);
+    }
+
+    @Test
+    public void crossInstanceListDraftsDoesNotDeleteActiveTempOrExposePartialWrites()
+            throws Exception {
+        File dir = temp.newFolder("cross_list_vs_write");
+        String uriA = "content://example/doc/active_a.txt";
+        String uriB = "content://example/doc/idle_b.txt";
+
+        FileStore.DraftStore seed = new FileStore.DraftStore(dir);
+        seed.saveDraft(new FileStore.Draft(
+                uriA, "active_a.txt", FileStore.sha256Hex("a0"), 10L, 2L, 100L, "existing v1"));
+        seed.saveDraft(new FileStore.Draft(
+                uriB, "idle_b.txt", FileStore.sha256Hex("b0"), 20L, 2L, 200L, "existing b"));
+
+        File abandonedTmp = new File(dir, "abandoned_old.tmp");
+        try (FileOutputStream out = new FileOutputStream(abandonedTmp)) {
+            out.write("stale bytes".getBytes(StandardCharsets.UTF_8));
+        }
+        assertTrue(abandonedTmp.isFile());
+
+        CountDownLatch midWrite = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        AtomicReference<Throwable> writeError = new AtomicReference<>();
+
+        FileStore.DraftStore writer = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                final FileOutputStream fos = new FileOutputStream(tmp);
+                final AtomicInteger writes = new AtomicInteger();
+                return new OutputStream() {
+                    @Override
+                    public void write(int b) throws IOException {
+                        fos.write(b);
+                    }
+
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        fos.write(b, off, len);
+                        if (writes.incrementAndGet() == 1) {
+                            midWrite.countDown();
+                            try {
+                                assertTrue(releaseWrite.await(5, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("Interrupted", e);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        fos.flush();
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        fos.close();
+                    }
+                };
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        });
+        FileStore.DraftStore lister = new FileStore.DraftStore(dir);
+
+        Thread writeThread = new Thread(() -> {
+            try {
+                writer.saveDraft(new FileStore.Draft(
+                        uriA, "active_a.txt", FileStore.sha256Hex("a0"),
+                        10L, 2L, 300L, "active write v2"));
+            } catch (Throwable t) {
+                writeError.set(t);
+            }
+        });
+        writeThread.start();
+        assertTrue(midWrite.await(5, TimeUnit.SECONDS));
+
+        // Listing from another DraftStore instance runs while writeThread holds active .tmp open.
+        List<FileStore.Draft> discovered = lister.listDrafts();
+        assertFalse(abandonedTmp.exists());
+        File activeTmp = new File(dir, writer.keyForUri(uriA) + ".tmp");
+        assertTrue("Active .tmp must not be deleted by concurrent listDrafts", activeTmp.isFile());
+        assertEquals(2, discovered.size());
+        assertEquals(uriB, discovered.get(0).uri);
+        assertEquals(uriA, discovered.get(1).uri);
+        assertEquals("existing v1", discovered.get(1).text);
+
+        releaseWrite.countDown();
+        writeThread.join(5000);
+        assertNull(writeError.get());
+        assertFalse(activeTmp.exists());
+
+        FileStore.DraftStore verifier = new FileStore.DraftStore(dir);
+        FileStore.Draft updated = verifier.loadDraft(uriA);
+        assertNotNull(updated);
+        assertEquals("active write v2", updated.text);
+        assertEquals(300L, updated.savedAt);
+    }
+
+    @Test
+    public void crossInstanceDeleteIfTextMatchesCannotClobberConcurrentNewerWrite()
+            throws Exception {
+        File dir = temp.newFolder("cross_delete_race");
+        String uri = "content://example/doc/delete_vs_write.txt";
+
+        FileStore.DraftStore init = new FileStore.DraftStore(dir);
+        init.saveDraft(new FileStore.Draft(
+                uri, "delete_vs_write.txt", FileStore.sha256Hex("0"), 10L, 1L, 100L, "v1"));
+
+        CountDownLatch enteredWrite = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        AtomicReference<Throwable> writeError = new AtomicReference<>();
+        AtomicBoolean deleteReturned = new AtomicBoolean(false);
+        AtomicBoolean deleteResult = new AtomicBoolean(true);
+
+        FileStore.DraftStore writer = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                enteredWrite.countDown();
+                try {
+                    assertTrue(releaseWrite.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+        FileStore.DraftStore deleter = new FileStore.DraftStore(dir);
+
+        Thread tWrite = new Thread(() -> {
+            try {
+                writer.saveDraft(new FileStore.Draft(
+                        uri, "delete_vs_write.txt", FileStore.sha256Hex("0"),
+                        10L, 1L, 200L, "v2 newer"));
+            } catch (Throwable t) {
+                writeError.set(t);
+            }
+        });
+        Thread tDelete = new Thread(() -> {
+            deleteResult.set(deleter.deleteDraftIfTextMatches(uri, "v1"));
+            deleteReturned.set(true);
+        });
+
+        tWrite.start();
+        assertTrue(enteredWrite.await(5, TimeUnit.SECONDS));
+        tDelete.start();
+        awaitBlocked(tDelete);
+        assertFalse(deleteReturned.get());
+
+        releaseWrite.countDown();
+        tWrite.join(5000);
+        tDelete.join(5000);
+
+        assertNull(writeError.get());
+        assertTrue(deleteReturned.get());
+        assertFalse(deleteResult.get());
+        FileStore.Draft surviving = init.loadDraft(uri);
+        assertNotNull(surviving);
+        assertEquals("v2 newer", surviving.text);
+
+        // Concurrent matching-text deletions across two instances serialize cleanly: one true, one false.
+        String uri2 = "content://example/doc/two_deleters.txt";
+        init.saveDraft(new FileStore.Draft(
+                uri2, "two_deleters.txt", FileStore.sha256Hex("0"), 10L, 1L, 300L, "same text"));
+
+        CountDownLatch deleteStarted = new CountDownLatch(1);
+        CountDownLatch releaseDelete = new CountDownLatch(1);
+        FileStore.DraftStore deleterA = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                deleteStarted.countDown();
+                try {
+                    assertTrue(releaseDelete.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return file.delete();
+            }
+        }));
+        FileStore.DraftStore deleterB = new FileStore.DraftStore(dir);
+        AtomicBoolean resultA = new AtomicBoolean(false);
+        AtomicBoolean resultB = new AtomicBoolean(true);
+
+        Thread tA = new Thread(() -> resultA.set(deleterA.deleteDraftIfTextMatches(uri2, "same text")));
+        Thread tB = new Thread(() -> resultB.set(deleterB.deleteDraftIfTextMatches(uri2, "same text")));
+
+        tA.start();
+        assertTrue(deleteStarted.await(5, TimeUnit.SECONDS));
+        tB.start();
+        awaitBlocked(tB);
+
+        releaseDelete.countDown();
+        tA.join(5000);
+        tB.join(5000);
+
+        assertTrue(resultA.get());
+        assertFalse(resultB.get());
+        assertNull(init.loadDraft(uri2));
+    }
+
+    @Test
+    public void crossInstanceReadDuringReplaceAndCorruptArtifactsRemainSafe() throws Exception {
+        File dir = temp.newFolder("cross_read_replace");
+        String uriA = "content://example/doc/replace_a.txt";
+        String uriB = "content://example/doc/other_b.txt";
+        String wrongUri = "content://example/doc/forged_c.txt";
+
+        FileStore.DraftStore seed = new FileStore.DraftStore(dir);
+        seed.saveDraft(new FileStore.Draft(
+                uriA, "replace_a.txt", FileStore.sha256Hex("a"), 10L, 1L, 100L, "old a"));
+        seed.saveDraft(new FileStore.Draft(
+                uriB, "other_b.txt", FileStore.sha256Hex("b"), 20L, 1L, 200L, "valid b"));
+
+        // Seed zero-byte, truncated, and forged-filename artifacts in the same directory.
+        try (FileOutputStream out = new FileOutputStream(new File(dir, "empty.draft"))) {
+            out.write(new byte[0]);
+        }
+        try (FileOutputStream out = new FileOutputStream(new File(dir, "truncated.draft"))) {
+            out.write("TXTMEDRAFT1\nuri=61\n".getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] bBytes = java.nio.file.Files.readAllBytes(seed.draftFile(uriB).toPath());
+        try (FileOutputStream out = new FileOutputStream(seed.draftFile(wrongUri))) {
+            out.write(bBytes);
+        }
+
+        CountDownLatch enteredWrite = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        AtomicReference<Throwable> writeError = new AtomicReference<>();
+
+        FileStore.DraftStore writer = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                enteredWrite.countDown();
+                try {
+                    assertTrue(releaseWrite.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+        FileStore.DraftStore readerB = new FileStore.DraftStore(dir);
+        FileStore.DraftStore readerA = new FileStore.DraftStore(dir);
+
+        Thread tWrite = new Thread(() -> {
+            try {
+                writer.saveDraft(new FileStore.Draft(
+                        uriA, "replace_a.txt", FileStore.sha256Hex("a"), 10L, 1L, 300L, "new a"));
+            } catch (Throwable t) {
+                writeError.set(t);
+            }
+        });
+        tWrite.start();
+        assertTrue(enteredWrite.await(5, TimeUnit.SECONDS));
+
+        // Reading unrelated uriB and listing drafts complete without blocking on uriA.
+        FileStore.Draft bDuringWrite = readerB.loadDraft(uriB);
+        assertNotNull(bDuringWrite);
+        assertEquals("valid b", bDuringWrite.text);
+
+        List<FileStore.Draft> duringWrite = readerB.listDrafts();
+        assertEquals(2, duringWrite.size());
+        assertEquals(uriB, duringWrite.get(0).uri);
+        assertEquals("old a", duringWrite.get(1).text);
+        assertNull(readerB.loadDraft(wrongUri));
+
+        AtomicReference<FileStore.Draft> loadedA = new AtomicReference<>();
+        Thread tReadA = new Thread(() -> loadedA.set(readerA.loadDraft(uriA)));
+        tReadA.start();
+        awaitBlocked(tReadA);
+
+        releaseWrite.countDown();
+        tWrite.join(5000);
+        tReadA.join(5000);
+
+        assertNull(writeError.get());
+        assertNotNull(loadedA.get());
+        assertEquals("new a", loadedA.get().text);
+        assertEquals(300L, loadedA.get().savedAt);
+    }
+
+    @Test
+    public void concurrentFirstTimeDirStateCreationSharesSingleDirState() throws Exception {
+        File dir = new File(temp.getRoot(), "fresh_race/drafts");
+        assertFalse(dir.exists());
+
+        int threadCount = 8;
+        CyclicBarrier barrier = new CyclicBarrier(threadCount);
+        ExecutorService pool = Executors.newFixedThreadPool(threadCount);
+        List<FileStore.DraftStore> stores = java.util.Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch holderEntered = new CountDownLatch(1);
+        CountDownLatch releaseHolder = new CountDownLatch(1);
+        AtomicReference<FileStore.DraftStore> gatedStore = new AtomicReference<>();
+
+        try {
+            List<Future<?>> created = new ArrayList<>();
+            for (int i = 0; i < threadCount; i++) {
+                final int idx = i;
+                created.add(pool.submit(() -> {
+                    try {
+                        assertTrue(barrier.await(5, TimeUnit.SECONDS) >= 0);
+                        File targetDir = (idx % 2 == 0) ? dir : new File(dir, ".");
+                        if (idx == 0) {
+                            FileStore.DraftStore ds = new FileStore.DraftStore(targetDir, delegatingOps(new FileStore.DraftStore.Ops() {
+                                @Override
+                                public OutputStream openTemp(File tmp) throws IOException {
+                                    holderEntered.countDown();
+                                    try {
+                                        assertTrue(releaseHolder.await(5, TimeUnit.SECONDS));
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                        throw new IOException("Interrupted", e);
+                                    }
+                                    return new FileOutputStream(tmp);
+                                }
+
+                                @Override
+                                public void sync(OutputStream out) {
+                                }
+
+                                @Override
+                                public boolean rename(File from, File to) {
+                                    return from.renameTo(to);
+                                }
+
+                                @Override
+                                public boolean delete(File file) {
+                                    return file.delete();
+                                }
+                            }));
+                            gatedStore.set(ds);
+                            stores.add(ds);
+                        } else {
+                            stores.add(new FileStore.DraftStore(targetDir));
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }));
+            }
+            for (Future<?> f : created) {
+                f.get(10, TimeUnit.SECONDS);
+            }
+            assertEquals(threadCount, stores.size());
+
+            String uri = "content://example/doc/dirstate_race.txt";
+            AtomicReference<Throwable> writeErr = new AtomicReference<>();
+            Thread holder = new Thread(() -> {
+                try {
+                    gatedStore.get().saveDraft(new FileStore.Draft(
+                            uri, "dirstate_race.txt", "b0", 1L, 1L, 100L, "holder"));
+                } catch (Throwable t) {
+                    writeErr.set(t);
+                }
+            });
+            holder.start();
+            assertTrue(holderEntered.await(5, TimeUnit.SECONDS));
+
+            // Pick a peer instance constructed at the same barrier and prove it shares uriLock.
+            FileStore.DraftStore peer = stores.get(1);
+            if (peer == gatedStore.get()) {
+                peer = stores.get(0);
+            }
+            final FileStore.DraftStore peerStore = peer;
+            AtomicReference<Throwable> peerErr = new AtomicReference<>();
+            Thread contender = new Thread(() -> {
+                try {
+                    peerStore.saveDraft(new FileStore.Draft(
+                            uri, "dirstate_race.txt", "b0", 1L, 1L, 200L, "peer"));
+                } catch (Throwable t) {
+                    peerErr.set(t);
+                }
+            });
+            contender.start();
+            awaitBlocked(contender);
+
+            releaseHolder.countDown();
+            holder.join(5000);
+            contender.join(5000);
+            assertNull(writeErr.get());
+            assertNull(peerErr.get());
+
+            FileStore.Draft finalDraft = stores.get(2).loadDraft(uri);
+            assertNotNull(finalDraft);
+            assertEquals("peer", finalDraft.text);
+            assertEquals(200L, finalDraft.savedAt);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void concurrentAccessThroughCanonicalAndRelativePathAliasesSharesLocks() throws Exception {
+        File dir = temp.newFolder("alias_dir");
+        File sub = new File(dir, "nested");
+        assertTrue(sub.mkdirs());
+        File canonicalAlias = dir.getCanonicalFile();
+        File dotAlias = new File(dir, ".");
+        File parentAlias = new File(sub, "..");
+
+        String uri = "content://example/doc/alias_note.txt";
+        CountDownLatch inWrite = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        AtomicReference<Throwable> err1 = new AtomicReference<>();
+        AtomicReference<Throwable> err2 = new AtomicReference<>();
+        AtomicReference<Throwable> err3 = new AtomicReference<>();
+
+        FileStore.DraftStore storeCanonical = new FileStore.DraftStore(canonicalAlias, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                inWrite.countDown();
+                try {
+                    assertTrue(releaseWrite.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+        FileStore.DraftStore storeDot = new FileStore.DraftStore(dotAlias);
+        FileStore.DraftStore storeParent = new FileStore.DraftStore(parentAlias);
+
+        Thread t1 = new Thread(() -> {
+            try {
+                storeCanonical.saveDraft(new FileStore.Draft(
+                        uri, "alias_note.txt", "sha", 10L, 2L, 100L, "from canonical"));
+            } catch (Throwable t) {
+                err1.set(t);
+            }
+        });
+        t1.start();
+        assertTrue(inWrite.await(5, TimeUnit.SECONDS));
+
+        AtomicReference<FileStore.Draft> readViaDot = new AtomicReference<>();
+        Thread t2 = new Thread(() -> {
+            try {
+                readViaDot.set(storeDot.loadDraft(uri));
+            } catch (Throwable t) {
+                err2.set(t);
+            }
+        });
+        Thread t3 = new Thread(() -> {
+            try {
+                storeParent.saveDraft(new FileStore.Draft(
+                        uri, "alias_note.txt", "sha", 10L, 2L, 300L, "from parent alias"));
+            } catch (Throwable t) {
+                err3.set(t);
+            }
+        });
+        t2.start();
+        t3.start();
+        awaitBlocked(t2);
+        awaitBlocked(t3);
+
+        releaseWrite.countDown();
+        t1.join(5000);
+        t2.join(5000);
+        t3.join(5000);
+
+        assertNull(err1.get());
+        assertNull(err2.get());
+        assertNull(err3.get());
+        assertNotNull(readViaDot.get());
+        FileStore.Draft latest = storeDot.loadDraft(uri);
+        assertNotNull(latest);
+        assertEquals("from parent alias", latest.text);
+        assertEquals(300L, latest.savedAt);
+        assertEquals(1, storeParent.listDrafts().size());
+    }
+
+    @Test
+    public void recreatedDraftStoreInstancesSerializeSameUriOperations() throws Exception {
+        File dir = temp.newFolder("recreated_same_uri");
+        String uri = "content://example/doc/recreated.txt";
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<Throwable> writeErr = new AtomicReference<>();
+
+        FileStore.DraftStore original = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                entered.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+
+        Thread t1 = new Thread(() -> {
+            try {
+                original.saveDraft(new FileStore.Draft(
+                        uri, "recreated.txt", "b", 1L, 1L, 100L, "v1"));
+            } catch (Throwable t) {
+                writeErr.set(t);
+            }
+        });
+        t1.start();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+        // Construct brand new DraftStore instances while t1 is mid-save; all must block on uriLock.
+        AtomicReference<FileStore.Draft> loadedByRecreated = new AtomicReference<>();
+        Thread tReader = new Thread(() -> loadedByRecreated.set(new FileStore.DraftStore(dir).loadDraft(uri)));
+        AtomicReference<Throwable> secondWriteErr = new AtomicReference<>();
+        Thread tWriter = new Thread(() -> {
+            try {
+                new FileStore.DraftStore(new File(dir, ".")).saveDraft(new FileStore.Draft(
+                        uri, "recreated.txt", "b", 1L, 1L, 200L, "v2"));
+            } catch (Throwable t) {
+                secondWriteErr.set(t);
+            }
+        });
+        tReader.start();
+        tWriter.start();
+        awaitBlocked(tReader);
+        awaitBlocked(tWriter);
+
+        release.countDown();
+        t1.join(5000);
+        tReader.join(5000);
+        tWriter.join(5000);
+
+        assertNull(writeErr.get());
+        assertNull(secondWriteErr.get());
+        assertNotNull(loadedByRecreated.get());
+        assertEquals("v2", new FileStore.DraftStore(dir).loadDraft(uri).text);
+    }
+
+    @Test
+    public void reentrantAndQueuedWritesSameTmpRefCountProtectsAndClearsActiveTemp()
+            throws Exception {
+        File dir = temp.newFolder("reentrant_tmp_refcount");
+        String uri = "content://example/doc/refcount.txt";
+        FileStore.DraftStore lister = new FileStore.DraftStore(dir);
+        FileStore.DraftStore nestedWriter = new FileStore.DraftStore(dir);
+
+        CountDownLatch outerPausedAfterNested = new CountDownLatch(1);
+        CountDownLatch releaseOuter = new CountDownLatch(1);
+        AtomicInteger openTempCalls = new AtomicInteger();
+        AtomicReference<Throwable> outerErr = new AtomicReference<>();
+
+        FileStore.DraftStore outerWriter = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                int call = openTempCalls.incrementAndGet();
+                if (call == 1) {
+                    // Reentrant save on the same thread bumps activeTmps count 1 -> 2 -> 1.
+                    nestedWriter.saveDraft(new FileStore.Draft(
+                            uri, "refcount.txt", "b", 1L, 1L, 150L, "nested draft"));
+                    // Create outer tmp after nested rename completes so lister observes it on disk.
+                    try (FileOutputStream partial = new FileOutputStream(tmp)) {
+                        partial.write("outer partial".getBytes(StandardCharsets.UTF_8));
+                    }
+                    outerPausedAfterNested.countDown();
+                    try {
+                        assertTrue(releaseOuter.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrupted", e);
+                    }
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+
+        Thread outerThread = new Thread(() -> {
+            try {
+                outerWriter.saveDraft(new FileStore.Draft(
+                        uri, "refcount.txt", "b", 1L, 1L, 200L, "outer draft"));
+            } catch (Throwable t) {
+                outerErr.set(t);
+            }
+        });
+        outerThread.start();
+        assertTrue(outerPausedAfterNested.await(5, TimeUnit.SECONDS));
+
+        // Even though the nested save already finished and decremented once (2 -> 1),
+        // the outer save still holds activeTmps count == 1 so listDrafts MUST preserve .tmp.
+        File expectedTmp = new File(dir, outerWriter.keyForUri(uri) + ".tmp");
+        assertTrue(expectedTmp.isFile());
+        List<FileStore.Draft> midList = lister.listDrafts();
+        assertEquals(1, midList.size());
+        assertEquals("nested draft", midList.get(0).text);
+        assertTrue("Active .tmp must remain protected while ref-count == 1", expectedTmp.isFile());
+
+        releaseOuter.countDown();
+        outerThread.join(5000);
+        assertNull(outerErr.get());
+        assertFalse(expectedTmp.exists());
+        assertEquals("outer draft", lister.loadDraft(uri).text);
+
+        // Once outer save completes, activeTmps count must drop to 0 so an orphaned .tmp with
+        // the exact same filename is deleted by listDrafts().
+        try (FileOutputStream orphan = new FileOutputStream(expectedTmp)) {
+            orphan.write("orphan".getBytes(StandardCharsets.UTF_8));
+        }
+        assertTrue(expectedTmp.isFile());
+        List<FileStore.Draft> afterList = lister.listDrafts();
+        assertEquals(1, afterList.size());
+        assertEquals("outer draft", afterList.get(0).text);
+        assertFalse("Final unmark must clear activeTmps so orphan .tmp is pruned", expectedTmp.exists());
+    }
+
+    @Test
+    public void exceptionsDuringTempCreationAndWriteUnregisterActiveTempAndPreserveDraft()
+            throws Exception {
+        File dir = temp.newFolder("ex_temp_write");
+        String uri = "content://example/doc/ex_write.txt";
+        FileStore.DraftStore baseline = new FileStore.DraftStore(dir);
+        String baseSha = FileStore.sha256Hex("base");
+        baseline.saveDraft(new FileStore.Draft(
+                uri, "ex_write.txt", baseSha, 11L, 4L, 100L, "stable draft"));
+
+        AtomicInteger faultMode = new AtomicInteger(0);
+        FileStore.DraftStore faulty = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                int mode = faultMode.get();
+                if (mode == 0) {
+                    throw new IOException("openTemp io");
+                }
+                if (mode == 1) {
+                    throw new IllegalStateException("openTemp runtime");
+                }
+                final FileOutputStream fos = new FileOutputStream(tmp);
+                return new FilterOutputStream(fos) {
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        if (mode == 2) {
+                            throw new IOException("write io");
+                        }
+                        if (mode == 3) {
+                            throw new IllegalStateException("write runtime");
+                        }
+                        fos.write(b, off, len);
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        if (mode == 4) {
+                            throw new RuntimeException("flush runtime");
+                        }
+                        fos.flush();
+                    }
+                };
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                if (faultMode.get() == 5) {
+                    throw new RuntimeException("delete runtime");
+                }
+                return file.delete();
+            }
+        });
+
+        File tmpFile = new File(dir, faulty.keyForUri(uri) + ".tmp");
+        for (int mode = 0; mode <= 4; mode++) {
+            faultMode.set(mode);
+            try {
+                faulty.saveDraft(new FileStore.Draft(
+                        uri, "ex_write.txt", baseSha, 11L, 4L, 200L + mode, "bad " + mode));
+                fail("Expected IOException for mode " + mode);
+            } catch (IOException expected) {
+                // Expected failure.
+            }
+            assertFalse("Temp should be deleted on failure mode " + mode, tmpFile.exists());
+            // Verify activeTmps was deregistered by creating an orphan and letting listDrafts prune it.
+            try (FileOutputStream out = new FileOutputStream(tmpFile)) {
+                out.write("stale".getBytes(StandardCharsets.UTF_8));
+            }
+            assertEquals(1, baseline.listDrafts().size());
+            assertFalse("activeTmps leaked for mode " + mode, tmpFile.exists());
+        }
+
+        // Even if catch-block ops.delete(tmp) throws RuntimeException, finally still unregisters activeTmps.
+        FileStore.DraftStore failWriteAndDelete = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                FileOutputStream fos = new FileOutputStream(tmp);
+                return new FilterOutputStream(fos) {
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        throw new IOException("write io before delete runtime");
+                    }
+                };
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                throw new RuntimeException("delete cleanup boom");
+            }
+        });
+        try {
+            failWriteAndDelete.saveDraft(new FileStore.Draft(
+                    uri, "ex_write.txt", baseSha, 11L, 4L, 999L, "fail cleanup"));
+            fail("Expected RuntimeException from injected delete");
+        } catch (RuntimeException expected) {
+            assertEquals("delete cleanup boom", expected.getMessage());
+        }
+        assertTrue("Leftover tmp exists when delete failed", tmpFile.isFile());
+        List<FileStore.Draft> cleaned = baseline.listDrafts();
+        assertEquals(1, cleaned.size());
+        assertEquals("stable draft", cleaned.get(0).text);
+        assertFalse("finally must unmark activeTmps so listDrafts removes leftover tmp", tmpFile.exists());
+
+        FileStore.Draft preserved = baseline.loadDraft(uri);
+        assertNotNull(preserved);
+        assertEquals("stable draft", preserved.text);
+        assertEquals(baseSha, preserved.baseSha256);
+        assertEquals(100L, preserved.savedAt);
+    }
+
+    @Test
+    public void exceptionsDuringSyncAndRenameUnregisterActiveTempAndPreserveDraft()
+            throws Exception {
+        File dir = temp.newFolder("ex_sync_rename");
+        String uri = "content://example/doc/ex_sync.txt";
+        FileStore.DraftStore baseline = new FileStore.DraftStore(dir);
+        baseline.saveDraft(new FileStore.Draft(
+                uri, "ex_sync.txt", "base", 5L, 4L, 100L, "original valid"));
+
+        AtomicInteger faultMode = new AtomicInteger(0);
+        FileStore.DraftStore faulty = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) throws IOException {
+                if (faultMode.get() == 0) {
+                    throw new IOException("sync io");
+                }
+                if (faultMode.get() == 1) {
+                    throw new IllegalStateException("sync runtime");
+                }
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                if (faultMode.get() == 2) {
+                    return false;
+                }
+                if (faultMode.get() == 3) {
+                    throw new IllegalStateException("rename runtime");
+                }
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        });
+
+        File tmpFile = new File(dir, faulty.keyForUri(uri) + ".tmp");
+        for (int mode = 0; mode <= 3; mode++) {
+            faultMode.set(mode);
+            try {
+                faulty.saveDraft(new FileStore.Draft(
+                        uri, "ex_sync.txt", "base", 5L, 4L, 200L + mode, "failed " + mode));
+                fail("Expected IOException for sync/rename mode " + mode);
+            } catch (IOException expected) {
+                // Expected failure.
+            }
+            assertFalse(tmpFile.exists());
+            try (FileOutputStream out = new FileOutputStream(tmpFile)) {
+                out.write("orphan".getBytes(StandardCharsets.UTF_8));
+            }
+            assertEquals(1, baseline.listDrafts().size());
+            assertFalse("activeTmps must be unregistered after sync/rename mode " + mode, tmpFile.exists());
+        }
+
+        // Subsequent normal save succeeds cleanly.
+        baseline.saveDraft(new FileStore.Draft(
+                uri, "ex_sync.txt", "base", 5L, 4L, 500L, "recovered save"));
+        assertEquals("recovered save", baseline.loadDraft(uri).text);
+    }
+
+    @Test
+    public void concurrentMatchingDeletionAndNewerCreationSerializeInBothOrders() throws Exception {
+        File dir = temp.newFolder("match_delete_vs_create");
+        String uri = "content://example/doc/match_order.txt";
+        FileStore.DraftStore seed = new FileStore.DraftStore(dir);
+        seed.saveDraft(new FileStore.Draft(
+                uri, "match_order.txt", "b", 1L, 1L, 100L, "v1"));
+
+        // Order A: deleter enters ops.delete(target) first while writer blocks on uriLock.
+        CountDownLatch deleteInFlight = new CountDownLatch(1);
+        CountDownLatch releaseDelete = new CountDownLatch(1);
+        FileStore.DraftStore deleter = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                deleteInFlight.countDown();
+                try {
+                    assertTrue(releaseDelete.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return file.delete();
+            }
+        }));
+        FileStore.DraftStore writer = new FileStore.DraftStore(dir);
+
+        AtomicBoolean deleted = new AtomicBoolean(false);
+        AtomicReference<Throwable> writeErr = new AtomicReference<>();
+        Thread tDel = new Thread(() -> deleted.set(deleter.deleteDraftIfTextMatches(uri, "v1")));
+        Thread tWrite = new Thread(() -> {
+            try {
+                writer.saveDraft(new FileStore.Draft(
+                        uri, "match_order.txt", "b", 1L, 1L, 200L, "v2 recreated"));
+            } catch (Throwable t) {
+                writeErr.set(t);
+            }
+        });
+
+        tDel.start();
+        assertTrue(deleteInFlight.await(5, TimeUnit.SECONDS));
+        tWrite.start();
+        awaitBlocked(tWrite);
+
+        releaseDelete.countDown();
+        tDel.join(5000);
+        tWrite.join(5000);
+
+        assertTrue(deleted.get());
+        assertNull(writeErr.get());
+        FileStore.Draft afterOrderA = seed.loadDraft(uri);
+        assertNotNull(afterOrderA);
+        assertEquals("v2 recreated", afterOrderA.text);
+        assertEquals(200L, afterOrderA.savedAt);
+    }
+
+    @Test
+    public void concurrentDeleteDraftAndRecreateSameUriPreserveIntegrity() throws Exception {
+        File dir = temp.newFolder("delete_vs_recreate");
+        String uri = "content://example/doc/del_recreate.txt";
+        FileStore.DraftStore seed = new FileStore.DraftStore(dir);
+        seed.saveDraft(new FileStore.Draft(uri, "del_recreate.txt", "b", 1L, 1L, 100L, "initial"));
+
+        // Order 1: deleteDraft paused inside delete(target) while saveDraft blocks on uriLock -> recreate wins.
+        CountDownLatch inDelete = new CountDownLatch(1);
+        CountDownLatch releaseDelete = new CountDownLatch(1);
+        FileStore.DraftStore deleter = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                inDelete.countDown();
+                try {
+                    assertTrue(releaseDelete.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return file.delete();
+            }
+        }));
+        FileStore.DraftStore writer = new FileStore.DraftStore(dir);
+
+        AtomicReference<Throwable> recreateErr = new AtomicReference<>();
+        Thread tDel = new Thread(() -> deleter.deleteDraft(uri));
+        Thread tWrite = new Thread(() -> {
+            try {
+                writer.saveDraft(new FileStore.Draft(uri, "del_recreate.txt", "b", 1L, 1L, 200L, "recreated"));
+            } catch (Throwable t) {
+                recreateErr.set(t);
+            }
+        });
+
+        tDel.start();
+        assertTrue(inDelete.await(5, TimeUnit.SECONDS));
+        tWrite.start();
+        awaitBlocked(tWrite);
+        releaseDelete.countDown();
+        tDel.join(5000);
+        tWrite.join(5000);
+
+        assertNull(recreateErr.get());
+        assertEquals("recreated", seed.loadDraft(uri).text);
+        assertFalse(new File(dir, seed.keyForUri(uri) + ".tmp").exists());
+
+        // Order 2: saveDraft paused in openTemp while deleteDraft blocks on uriLock -> delete wins cleanly.
+        CountDownLatch inSave = new CountDownLatch(1);
+        CountDownLatch releaseSave = new CountDownLatch(1);
+        FileStore.DraftStore gatedWriter = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                inSave.countDown();
+                try {
+                    assertTrue(releaseSave.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+        FileStore.DraftStore plainDeleter = new FileStore.DraftStore(dir);
+
+        AtomicReference<Throwable> saveErr = new AtomicReference<>();
+        Thread tSave2 = new Thread(() -> {
+            try {
+                gatedWriter.saveDraft(new FileStore.Draft(
+                        uri, "del_recreate.txt", "b", 1L, 1L, 300L, "before delete"));
+            } catch (Throwable t) {
+                saveErr.set(t);
+            }
+        });
+        Thread tDel2 = new Thread(() -> plainDeleter.deleteDraft(uri));
+
+        tSave2.start();
+        assertTrue(inSave.await(5, TimeUnit.SECONDS));
+        tDel2.start();
+        awaitBlocked(tDel2);
+        releaseSave.countDown();
+        tSave2.join(5000);
+        tDel2.join(5000);
+
+        assertNull(saveErr.get());
+        assertNull(seed.loadDraft(uri));
+        assertEquals(0, seed.listDrafts().size());
+        assertFalse(new File(dir, seed.keyForUri(uri) + ".tmp").exists());
+    }
+
+    @Test
+    public void weakReferenceGcWhileOperationsActivePreservesLockSynchronization() throws Exception {
+        File dir = temp.newFolder("weak_ref_active");
+        String uri = "content://example/doc/weak_lock.txt";
+
+        CountDownLatch holderEntered = new CountDownLatch(1);
+        CountDownLatch releaseHolder = new CountDownLatch(1);
+        AtomicReference<Throwable> err1 = new AtomicReference<>();
+        AtomicReference<Throwable> err2 = new AtomicReference<>();
+        AtomicReference<Throwable> err3 = new AtomicReference<>();
+
+        Thread t1 = new Thread(() -> {
+            try {
+                // Intentionally drop local DraftStore reference once saveDraft is executing.
+                new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+                    @Override
+                    public OutputStream openTemp(File tmp) throws IOException {
+                        holderEntered.countDown();
+                        try {
+                            assertTrue(releaseHolder.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("Interrupted", e);
+                        }
+                        return new FileOutputStream(tmp);
+                    }
+
+                    @Override
+                    public void sync(OutputStream out) {
+                    }
+
+                    @Override
+                    public boolean rename(File from, File to) {
+                        return from.renameTo(to);
+                    }
+
+                    @Override
+                    public boolean delete(File file) {
+                        return file.delete();
+                    }
+                })).saveDraft(new FileStore.Draft(uri, "weak_lock.txt", "b", 1L, 1L, 100L, "t1"));
+            } catch (Throwable t) {
+                err1.set(t);
+            }
+        });
+        t1.start();
+        assertTrue(holderEntered.await(5, TimeUnit.SECONDS));
+
+        Thread t2 = new Thread(() -> {
+            try {
+                new FileStore.DraftStore(dir).saveDraft(
+                        new FileStore.Draft(uri, "weak_lock.txt", "b", 1L, 1L, 200L, "t2"));
+            } catch (Throwable t) {
+                err2.set(t);
+            }
+        });
+        t2.start();
+        awaitBlocked(t2);
+
+        // Request GC while active operations hold DirState and uriLock on their stacks/monitors.
+        for (int i = 0; i < 3; i++) {
+            System.gc();
+            System.runFinalization();
+        }
+
+        // A third newly created DraftStore must still resolve to the same active DirState/uriLock.
+        Thread t3 = new Thread(() -> {
+            try {
+                new FileStore.DraftStore(new File(dir, ".")).saveDraft(
+                        new FileStore.Draft(uri, "weak_lock.txt", "b", 1L, 1L, 300L, "t3"));
+            } catch (Throwable t) {
+                err3.set(t);
+            }
+        });
+        t3.start();
+        awaitBlocked(t3);
+
+        releaseHolder.countDown();
+        t1.join(5000);
+        t2.join(5000);
+        t3.join(5000);
+
+        assertNull(err1.get());
+        assertNull(err2.get());
+        assertNull(err3.get());
+        FileStore.Draft finalDraft = new FileStore.DraftStore(dir).loadDraft(uri);
+        assertNotNull(finalDraft);
+        assertTrue("t2".equals(finalDraft.text) || "t3".equals(finalDraft.text));
+        assertFalse(new File(dir, new FileStore.DraftStore(dir).keyForUri(uri) + ".tmp").exists());
+    }
+
+    @Test
+    public void independentUrisAndDirectoriesDoNotSerializeOnReadsWritesDeletes()
+            throws Exception {
+        File dir1 = temp.newFolder("indep_dir1");
+        File dir2 = temp.newFolder("indep_dir2");
+        String uriA = "content://example/doc/slow_a.txt";
+        String uriB = "content://example/doc/fast_b.txt";
+        String uriC = "content://example/doc/fast_c.txt";
+        String uriD = "content://example/doc/dir2_d.txt";
+
+        FileStore.DraftStore peerDir1 = new FileStore.DraftStore(dir1);
+        peerDir1.saveDraft(new FileStore.Draft(uriC, "fast_c.txt", "b", 1L, 1L, 50L, "to delete"));
+        FileStore.DraftStore peerDir2 = new FileStore.DraftStore(dir2);
+
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        AtomicReference<Throwable> slowErr = new AtomicReference<>();
+        FileStore.DraftStore slowStore = new FileStore.DraftStore(dir1, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                slowEntered.countDown();
+                try {
+                    assertTrue(releaseSlow.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        }));
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> slowFuture = pool.submit(() -> {
+                try {
+                    slowStore.saveDraft(new FileStore.Draft(
+                            uriA, "slow_a.txt", "b", 1L, 1L, 100L, "slow A"));
+                } catch (Throwable t) {
+                    slowErr.set(t);
+                }
+            });
+            assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
+
+            // While uriA is blocked in saveDraft on dir1, all operations on uriB, uriC, and dir2 complete immediately.
+            Future<?> fastFuture = pool.submit(() -> {
+                try {
+                    peerDir1.saveDraft(new FileStore.Draft(
+                            uriB, "fast_b.txt", "b", 1L, 1L, 200L, "fast B"));
+                    assertEquals("fast B", peerDir1.loadDraft(uriB).text);
+                    assertTrue(peerDir1.deleteDraftIfTextMatches(uriC, "to delete"));
+                    peerDir2.saveDraft(new FileStore.Draft(
+                            uriD, "dir2_d.txt", "b", 1L, 1L, 300L, "dir2 D"));
+                    assertEquals("dir2 D", peerDir2.loadDraft(uriD).text);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            fastFuture.get(5, TimeUnit.SECONDS);
+
+            releaseSlow.countDown();
+            slowFuture.get(5, TimeUnit.SECONDS);
+            assertNull(slowErr.get());
+            assertEquals("slow A", peerDir1.loadDraft(uriA).text);
+            assertEquals("fast B", peerDir1.loadDraft(uriB).text);
+            assertNull(peerDir1.loadDraft(uriC));
+            assertEquals("dir2 D", peerDir2.loadDraft(uriD).text);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void concurrentMixedStressDoesNotDeadlockOrCorruptAcrossInstances() throws Exception {
+        File dir = temp.newFolder("mixed_stress");
+        File sub = new File(dir, "sub");
+        assertTrue(sub.mkdirs());
+        File[] aliases = {dir, new File(dir, "."), new File(sub, "..")};
+        String[] uris = {
+                "content://example/doc/stress_0.txt",
+                "content://example/doc/stress_1.txt",
+                "content://example/doc/stress_2.txt"
+        };
+
+        int workers = 8;
+        int roundsPerWorker = 40;
+        CyclicBarrier barrier = new CyclicBarrier(workers);
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        AtomicInteger successfulWrites = new AtomicInteger();
+
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int w = 0; w < workers; w++) {
+                final int workerId = w;
+                futures.add(pool.submit(() -> {
+                    try {
+                        assertTrue(barrier.await(5, TimeUnit.SECONDS) >= 0);
+                        for (int r = 0; r < roundsPerWorker; r++) {
+                            File alias = aliases[(workerId + r) % aliases.length];
+                            String uri = uris[(workerId + r) % uris.length];
+                            int op = (workerId * 7 + r) % 6;
+                            if (op == 0 || op == 1) {
+                                String body = "w" + workerId + "_r" + r + "_عربي";
+                                FileStore.DraftStore s = new FileStore.DraftStore(alias);
+                                s.saveDraft(new FileStore.Draft(
+                                        uri, "stress.txt", FileStore.sha256Hex("base"),
+                                        10L, 4L, 1000L + r, body));
+                                successfulWrites.incrementAndGet();
+                            } else if (op == 2) {
+                                FileStore.Draft loaded = new FileStore.DraftStore(alias).loadDraft(uri);
+                                if (loaded != null) {
+                                    assertEquals(uri, loaded.uri);
+                                    assertTrue(loaded.text.startsWith("w"));
+                                }
+                            } else if (op == 3) {
+                                List<FileStore.Draft> all = new FileStore.DraftStore(alias).listDrafts();
+                                for (FileStore.Draft d : all) {
+                                    assertNotNull(d.uri);
+                                    assertTrue(d.text.startsWith("w"));
+                                }
+                            } else if (op == 4) {
+                                FileStore.DraftStore s = new FileStore.DraftStore(alias);
+                                FileStore.Draft current = s.loadDraft(uri);
+                                if (current != null) {
+                                    s.deleteDraftIfTextMatches(uri, current.text);
+                                }
+                            } else {
+                                new FileStore.DraftStore(alias).deleteDraft(uri);
+                            }
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException("Worker " + workerId + " failed", e);
+                    }
+                }));
+            }
+            for (Future<?> f : futures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
+            assertTrue(successfulWrites.get() > 0);
+
+            FileStore.DraftStore verifier = new FileStore.DraftStore(dir);
+            List<FileStore.Draft> finalList = verifier.listDrafts();
+            for (FileStore.Draft d : finalList) {
+                FileStore.Draft reloaded = verifier.loadDraft(d.uri);
+                assertNotNull(reloaded);
+                assertEquals(d.text, reloaded.text);
+                assertEquals(d.savedAt, reloaded.savedAt);
+            }
+            File[] files = dir.listFiles();
+            assertNotNull(files);
+            for (File f : files) {
+                assertFalse("No .tmp files should remain after stress completion",
+                        f.getName().endsWith(".tmp"));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void emptySourceAndIdenticalContentWithChangedMetadataAreClassifiedSafely() {
+        String emptySha = FileStore.sha256Hex("");
+        FileStore.Draft nonEmptyDraftFromEmpty = new FileStore.Draft(
+                "content://example/doc/empty.txt", "empty.txt", emptySha, 100L, 0L, 200L, "new note");
+        FileStore.Draft nonEmptyDraftFromOther = new FileStore.Draft(
+                "content://example/doc/empty.txt", "empty.txt", FileStore.sha256Hex("prev"), 100L, 4L, 200L, "new note");
+        FileStore.Draft emptyDraftFromEmpty = new FileStore.Draft(
+                "content://example/doc/empty.txt", "empty.txt", emptySha, 100L, 0L, 200L, "");
+
+        assertEquals(
+                FileStore.RecoveryAction.RESTORE_CLEAN,
+                FileStore.DraftStore.evaluateRecovery(nonEmptyDraftFromEmpty, "", 100L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED,
+                FileStore.DraftStore.evaluateRecovery(nonEmptyDraftFromOther, "", 100L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.ALREADY_SYNCED,
+                FileStore.DraftStore.evaluateRecovery(emptyDraftFromEmpty, "", 100L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.SOURCE_UNAVAILABLE,
+                FileStore.DraftStore.evaluateRecovery(nonEmptyDraftFromEmpty, "", -1L, false).action);
+
+        // Identical text with modified timestamp and mismatched baseSha256 is ALREADY_SYNCED unless truncated.
+        FileStore.Draft syncedDiffMeta = new FileStore.Draft(
+                "content://example/doc/same.txt", "same.txt", FileStore.sha256Hex("older"), 10L, 5L, 200L, "same");
+        assertEquals(
+                FileStore.RecoveryAction.ALREADY_SYNCED,
+                FileStore.DraftStore.evaluateRecovery(syncedDiffMeta, "same", 999L, true, false).action);
+        assertEquals(
+                FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED,
+                FileStore.DraftStore.evaluateRecovery(syncedDiffMeta, "same", 999L, true, true).action);
+
+        // externalNewer exact boundary conditions.
+        assertFalse(FileStore.DraftStore.evaluateRecovery(syncedDiffMeta, "other", 200L, true).externalNewer);
+        assertFalse(FileStore.DraftStore.evaluateRecovery(syncedDiffMeta, "other", 0L, true).externalNewer);
+        assertFalse(FileStore.DraftStore.evaluateRecovery(syncedDiffMeta, "other", -1L, true).externalNewer);
+        assertTrue(FileStore.DraftStore.evaluateRecovery(syncedDiffMeta, "other", 201L, true).externalNewer);
+        FileStore.Draft zeroSavedAt = new FileStore.Draft(
+                "content://example/doc/same.txt", "same.txt", "", 10L, 5L, 0L, "same");
+        assertFalse(FileStore.DraftStore.evaluateRecovery(zeroSavedAt, "other", 500L, true).externalNewer);
+    }
+
+    @Test
+    public void postClassificationExternalChangeDeletionAndRestorationTransitions()
+            throws Exception {
+        File dir = temp.newFolder("post_classification_transitions");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/lifecycle_eval.txt";
+
+        store.saveDraft(new FileStore.Draft(
+                uri, "lifecycle_eval.txt", FileStore.sha256Hex("v0"), 100L, 2L, 200L, "draft v1"));
+        FileStore.Draft draft = store.loadDraft(uri);
+        assertNotNull(draft);
+
+        // 1. Clean baseline before restore.
+        assertEquals(
+                FileStore.RecoveryAction.RESTORE_CLEAN,
+                FileStore.DraftStore.evaluateRecovery(draft, "v0", 100L, true).action);
+
+        // 2. External modification happens after initial classification before restore.
+        FileStore.RecoveryEvaluation afterExternalEdit = FileStore.DraftStore.evaluateRecovery(
+                store.loadDraft(uri), "external edit", 300L, true);
+        assertEquals(FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED, afterExternalEdit.action);
+        assertTrue(afterExternalEdit.externalNewer);
+        assertEquals("draft v1", afterExternalEdit.draft.text);
+
+        // 3. Source deleted/unreadable after classification -> SOURCE_UNAVAILABLE, draft preserved.
+        FileStore.RecoveryEvaluation afterDelete = FileStore.DraftStore.evaluateRecovery(
+                store.loadDraft(uri), null, -1L, false);
+        assertEquals(FileStore.RecoveryAction.SOURCE_UNAVAILABLE, afterDelete.action);
+        assertEquals("draft v1", afterDelete.draft.text);
+
+        // 4. Source becomes available again -> clean, conflict, or synced depending on restored file content.
+        assertEquals(
+                FileStore.RecoveryAction.RESTORE_CLEAN,
+                FileStore.DraftStore.evaluateRecovery(store.loadDraft(uri), "v0", 100L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED,
+                FileStore.DraftStore.evaluateRecovery(store.loadDraft(uri), "other", 150L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.ALREADY_SYNCED,
+                FileStore.DraftStore.evaluateRecovery(store.loadDraft(uri), "draft v1", 350L, true).action);
+    }
+
+    @Test
+    public void invalidUriOversizedHeaderAndBadUriHexAreHandledSafely() throws Exception {
+        File dir = temp.newFolder("invalid_uri_header");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        try {
+            store.saveDraft(new FileStore.Draft(null, "a.txt", "s", 1L, 1L, 10L, "x"));
+            fail("Expected IOException for null URI");
+        } catch (IOException expected) {
+            // Expected.
+        }
+        try {
+            store.saveDraft(new FileStore.Draft("", "a.txt", "s", 1L, 1L, 10L, "x"));
+            fail("Expected IOException for empty URI");
+        } catch (IOException expected) {
+            // Expected.
+        }
+        assertNull(store.loadDraft(null));
+        assertNull(store.loadDraft(""));
+        store.deleteDraft(null);
+        store.deleteDraft("");
+        assertFalse(store.deleteDraftIfTextMatches(null, "x"));
+        assertFalse(store.deleteDraftIfTextMatches("", "x"));
+
+        // URI containing newline and Arabic round-trips cleanly via hex encoding.
+        String trickyUri = "content://example/doc/line1\nملاحظة.txt";
+        store.saveDraft(new FileStore.Draft(
+                trickyUri, "name\nline2.txt", FileStore.sha256Hex("b"), 1L, 1L, 50L, "body"));
+        FileStore.Draft loadedTricky = store.loadDraft(trickyUri);
+        assertNotNull(loadedTricky);
+        assertEquals(trickyUri, loadedTricky.uri);
+        assertEquals("name\nline2.txt", loadedTricky.displayName);
+
+        // Oversized header (> 16 KB) and empty uri= field are rejected safely.
+        String longUri = "content://example/doc/" + "u".repeat(9000);
+        store.saveDraft(new FileStore.Draft(longUri, "long.txt", "s", 1L, 1L, 60L, "ignored"));
+        assertNull(store.loadDraft(longUri));
+
+        String emptyUriTarget = "content://example/doc/empty_header_uri.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(emptyUriTarget))) {
+            out.write("TXTMEDRAFT1\nuri=\n---\nbody".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(emptyUriTarget));
+
+        String badHexTarget = "content://example/doc/bad_hex_uri.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(badHexTarget))) {
+            out.write("TXTMEDRAFT1\nuri=zz\n---\nbody".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(badHexTarget));
+
+        List<FileStore.Draft> discovered = store.listDrafts();
+        assertEquals(1, discovered.size());
+        assertEquals(trickyUri, discovered.get(0).uri);
+    }
+
+    @Test
+    public void safSaveSuccessWithCleanupFailureRetainsDraftForIdempotentRetry() throws Exception {
+        File dir = temp.newFolder("cleanup_retry");
+        String uri = "content://example/doc/retry_cleanup.txt";
+        AtomicBoolean failDelete = new AtomicBoolean(true);
+
+        FileStore.DraftStore store = new FileStore.DraftStore(dir, delegatingOps(new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return !failDelete.get() && file.delete();
+            }
+        }));
+
+        store.saveDraft(new FileStore.Draft(
+                uri, "retry_cleanup.txt", FileStore.sha256Hex("base"), 10L, 4L, 100L, "synced text"));
+
+        // SAF write succeeded, but first cleanup attempt failed to unlink .draft.
+        EditorActivity.DraftCoordinator coordinator =
+                new EditorActivity.DraftCoordinator(store, Runnable::run);
+        coordinator.onSyncSaveSuccess(uri, "synced text");
+        assertNotNull(store.loadDraft(uri));
+        assertFalse(store.deleteDraftIfTextMatches(uri, "synced text"));
+
+        // Re-evaluation after restart against synced source classifies ALREADY_SYNCED and retries cleanly.
+        failDelete.set(false);
+        FileStore.Draft recovered = store.loadDraft(uri);
+        assertEquals(
+                FileStore.RecoveryAction.ALREADY_SYNCED,
+                FileStore.DraftStore.evaluateRecovery(recovered, "synced text", 200L, true).action);
+        assertTrue(store.deleteDraftIfTextMatches(uri, "synced text"));
+        assertNull(store.loadDraft(uri));
+
+        // Repeated cleanup retries are idempotent no-ops.
+        assertFalse(store.deleteDraftIfTextMatches(uri, "synced text"));
+        coordinator.deleteSync(uri);
+        store.deleteDraft(uri);
+    }
+
+    @Test
+    public void saveCopySuccessDeletesDraftAndBlocksStaleAsyncWhileFailureRetainsDraft()
+            throws Exception {
+        File dir = temp.newFolder("save_copy_flow");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String oldUri = "content://example/doc/unavailable.txt";
+        String otherUri = "content://example/doc/other_pending.txt";
+
+        FileStore.Draft original = new FileStore.Draft(
+                oldUri, "unavailable.txt", FileStore.sha256Hex("base"), 10L, 4L, 100L, "unsaved copy text");
+        FileStore.Draft other = new FileStore.Draft(
+                otherUri, "other_pending.txt", FileStore.sha256Hex("other"), 20L, 5L, 200L, "keep me");
+        store.saveDraft(original);
+        store.saveDraft(other);
+
+        // 1. Failed Save Copy leaves original draft untouched and still SOURCE_UNAVAILABLE.
+        assertEquals(
+                FileStore.RecoveryAction.SOURCE_UNAVAILABLE,
+                FileStore.DraftStore.evaluateRecovery(store.loadDraft(oldUri), null, -1L, false).action);
+        assertEquals("unsaved copy text", store.loadDraft(oldUri).text);
+
+        // 2. Successful Save Copy deletes via coordinator.deleteSync and blocks any stale async write.
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        CountDownLatch asyncEntered = new CountDownLatch(1);
+        CountDownLatch releaseAsync = new CountDownLatch(1);
+        AtomicReference<Future<?>> asyncFuture = new AtomicReference<>();
+        try {
+            EditorActivity.DraftCoordinator coordinator = new EditorActivity.DraftCoordinator(
+                    store,
+                    command -> asyncFuture.set(worker.submit(() -> {
+                        asyncEntered.countDown();
+                        try {
+                            assertTrue(releaseAsync.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            fail("Interrupted waiting for barrier");
+                        }
+                        command.run();
+                    })));
+            coordinator.saveAsync(original);
+            assertTrue(asyncEntered.await(5, TimeUnit.SECONDS));
+
+            coordinator.deleteSync(oldUri);
+            assertNull(store.loadDraft(oldUri));
+
+            releaseAsync.countDown();
+            asyncFuture.get().get(5, TimeUnit.SECONDS);
+
+            assertNull(store.loadDraft(oldUri));
+            assertEquals("keep me", store.loadDraft(otherUri).text);
+            assertEquals(1, store.listDrafts().size());
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    private static String toHexUtf8(String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    @Test
+    public void malformedAndTruncatedUtf8BytesInDraftAreRejectedNeverRestoredAsClean()
+            throws Exception {
+        File dir = temp.newFolder("strict_utf8_drafts");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String validUri = "content://example/doc/valid_preserved.txt";
+        String badBodyUri = "content://example/doc/bad_body_utf8.txt";
+        String truncatedUtf8Uri = "content://example/doc/truncated_utf8.txt";
+        String badNameHexUtf8Uri = "content://example/doc/bad_name_utf8.txt";
+        String badHeaderByteUri = "content://example/doc/bad_header_raw.txt";
+        String badUriUtf8 = "content://example/doc/\uFFFD_bad_uri.txt";
+
+        // Valid draft containing a legitimate U+FFFD character (e.g. from an imported non-UTF-8 file)
+        // encodes as valid UTF-8 (EF BF BD) and remains readable alongside corrupted drafts.
+        String baseText = "clean original \uFFFD";
+        store.saveDraft(new FileStore.Draft(
+                validUri, "valid.txt", FileStore.sha256Hex(baseText), 10L, 17L, 100L,
+                "edited \uFFFD text"));
+
+        String cleanSource = "hello world";
+        byte[] headerWithCleanSha = ("TXTMEDRAFT1\n"
+                + "uri=" + toHexUtf8(badBodyUri) + "\n"
+                + "name=" + toHexUtf8("bad.txt") + "\n"
+                + "baseSha256=" + FileStore.sha256Hex(cleanSource) + "\n"
+                + "baseModified=10\n"
+                + "baseSize=11\n"
+                + "savedAt=200\n"
+                + "---\n").getBytes(StandardCharsets.UTF_8);
+
+        // 1. Malformed UTF-8 bytes in body (0xFF 0xFE 0x80) must NOT become '\uFFFD' RESTORE_CLEAN.
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(badBodyUri))) {
+            out.write(headerWithCleanSha);
+            out.write(new byte[]{'h', 'e', 'l', 'l', 'o', (byte) 0xFF, (byte) 0xFE, (byte) 0x80});
+        }
+        FileStore.Draft badBody = store.loadDraft(badBodyUri);
+        assertNull(badBody);
+        assertEquals(
+                FileStore.RecoveryAction.NONE,
+                FileStore.DraftStore.evaluateRecovery(badBody, cleanSource, 10L, true).action);
+
+        // 2. Truncated 4-byte emoji UTF-8 sequence [F0 9F 98] at EOF must be rejected cleanly.
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(truncatedUtf8Uri))) {
+            out.write(("TXTMEDRAFT1\nuri=" + toHexUtf8(truncatedUtf8Uri)
+                    + "\nbaseSha256=" + FileStore.sha256Hex(cleanSource)
+                    + "\n---\n").getBytes(StandardCharsets.UTF_8));
+            out.write(new byte[]{'o', 'k', ' ', (byte) 0xF0, (byte) 0x9F, (byte) 0x98});
+        }
+        assertNull(store.loadDraft(truncatedUtf8Uri));
+
+        // 3. Invalid UTF-8 bytes inside hex-encoded name=, raw header bytes, and hex-encoded uri=.
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(badNameHexUtf8Uri))) {
+            out.write(("TXTMEDRAFT1\nuri=" + toHexUtf8(badNameHexUtf8Uri)
+                    + "\nname=c328\n---\nbody").getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(badNameHexUtf8Uri));
+
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(badHeaderByteUri))) {
+            out.write(("TXTMEDRAFT1\nuri=" + toHexUtf8(badHeaderByteUri)
+                    + "\nextra=").getBytes(StandardCharsets.UTF_8));
+            out.write(new byte[]{(byte) 0xFF, '\n'});
+            out.write("---\nbody".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(badHeaderByteUri));
+
+        try (FileOutputStream out = new FileOutputStream(
+                new File(dir, FileStore.sha256Hex("ff") + ".draft"))) {
+            out.write("TXTMEDRAFT1\nuri=ff\n---\nbody".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(badUriUtf8));
+
+        // Unrelated valid draft with encoded U+FFFD remains recoverable and untouched.
+        List<FileStore.Draft> discovered = store.listDrafts();
+        assertEquals(1, discovered.size());
+        assertEquals(validUri, discovered.get(0).uri);
+        assertEquals("edited \uFFFD text", discovered.get(0).text);
+        assertNotNull(store.loadDraft(validUri));
+    }
+
+    @Test
+    public void headerBoundaryAtAndBeyondMaxHeaderBytesAndLineOrderingAreEnforced()
+            throws Exception {
+        File dir = temp.newFolder("header_bounds");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String exactUri = "content://example/doc/exact_header.txt";
+        String overUri = "content://example/doc/over_header.txt";
+        String badMagicUri = "content://example/doc/bad_magic.txt";
+        String crlfUri = "content://example/doc/crlf_header.txt";
+        String noUriKeyTarget = "content://example/doc/no_uri_key.txt";
+
+        // Build header ending at exactly MAX_HEADER_BYTES (16,384 bytes) including "---\n".
+        String exactPrefix = "TXTMEDRAFT1\nuri=" + toHexUtf8(exactUri) + "\npad=";
+        String exactSuffix = "\n---\n";
+        int padLenExact = FileStore.DraftStore.MAX_HEADER_BYTES
+                - exactPrefix.length() - exactSuffix.length();
+        assertTrue(padLenExact > 0);
+        String exactHeader = exactPrefix + "a".repeat(padLenExact) + exactSuffix;
+        assertEquals(FileStore.DraftStore.MAX_HEADER_BYTES,
+                exactHeader.getBytes(StandardCharsets.UTF_8).length);
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(exactUri))) {
+            out.write(exactHeader.getBytes(StandardCharsets.UTF_8));
+            out.write("exact boundary body".getBytes(StandardCharsets.UTF_8));
+        }
+        FileStore.Draft loadedExact = store.loadDraft(exactUri);
+        assertNotNull(loadedExact);
+        assertEquals("exact boundary body", loadedExact.text);
+
+        // One byte over MAX_HEADER_BYTES (16,385 bytes) must be rejected cleanly.
+        String overPrefix = "TXTMEDRAFT1\nuri=" + toHexUtf8(overUri) + "\npad=";
+        int padLenOver = (FileStore.DraftStore.MAX_HEADER_BYTES + 1)
+                - overPrefix.length() - exactSuffix.length();
+        String overHeader = overPrefix + "b".repeat(padLenOver) + exactSuffix;
+        assertEquals(FileStore.DraftStore.MAX_HEADER_BYTES + 1,
+                overHeader.getBytes(StandardCharsets.UTF_8).length);
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(overUri))) {
+            out.write(overHeader.getBytes(StandardCharsets.UTF_8));
+            out.write("should not parse".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(overUri));
+
+        // Truncated magic, wrong magic version (TXTMEDRAFT2), CRLF header, and missing uri= key.
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(badMagicUri))) {
+            out.write(("TXTMEDRAFT2\nuri=" + toHexUtf8(badMagicUri) + "\n---\nbody")
+                    .getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(badMagicUri));
+
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(badMagicUri))) {
+            out.write("TXTMEDRAF".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(badMagicUri));
+
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(crlfUri))) {
+            out.write(("TXTMEDRAFT1\r\nuri=" + toHexUtf8(crlfUri) + "\r\n---\r\nbody")
+                    .getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(crlfUri));
+
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(noUriKeyTarget))) {
+            out.write("TXTMEDRAFT1\nname=61\n---\nbody".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(noUriKeyTarget));
+
+        List<FileStore.Draft> validOnly = store.listDrafts();
+        assertEquals(1, validOnly.size());
+        assertEquals(exactUri, validOnly.get(0).uri);
+    }
+
+    @Test
+    public void duplicateConflictingMetadataExtremeNumbersAndLegacyCompatibility()
+            throws Exception {
+        File dir = temp.newFolder("dup_meta_extreme");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        // 1. Valid TXTMEDRAFT1 draft with unknown future key, reordered keys, huge baseSize, and Long.MAX_VALUE savedAt.
+        String legacyUri = "content://example/doc/legacy_reordered.txt";
+        String legacyBody = "small body";
+        String baseText = "original";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(legacyUri))) {
+            String raw = "TXTMEDRAFT1\n"
+                    + "savedAt=" + Long.MAX_VALUE + "\n"
+                    + "futureOptionalField=some_value\n"
+                    + "baseSize=" + Long.MAX_VALUE + "\n"
+                    + "baseModified=-500\n"
+                    + "baseSha256=" + FileStore.sha256Hex(baseText) + "\n"
+                    + "name=" + toHexUtf8("legacy.txt") + "\n"
+                    + "uri=" + toHexUtf8(legacyUri) + "\n"
+                    + "---\n"
+                    + legacyBody;
+            out.write(raw.getBytes(StandardCharsets.UTF_8));
+        }
+        FileStore.Draft legacy = store.loadDraft(legacyUri);
+        assertNotNull(legacy);
+        assertEquals(legacyUri, legacy.uri);
+        assertEquals("legacy.txt", legacy.displayName);
+        assertEquals(Long.MAX_VALUE, legacy.baseSize);
+        assertEquals(-500L, legacy.baseModified);
+        assertEquals(Long.MAX_VALUE, legacy.savedAt);
+        assertEquals(legacyBody, legacy.text);
+        assertEquals(
+                FileStore.RecoveryAction.RESTORE_CLEAN,
+                FileStore.DraftStore.evaluateRecovery(legacy, baseText, -500L, true).action);
+        // Comparing external modified against Long.MAX_VALUE savedAt must not overflow or misreport newer.
+        FileStore.RecoveryEvaluation conflictEval = FileStore.DraftStore.evaluateRecovery(
+                legacy, "changed elsewhere", 9999999L, true);
+        assertEquals(FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED, conflictEval.action);
+        assertFalse(conflictEval.externalNewer);
+
+        // 2. Integer overflow in long fields falls back safely without throwing or allocating memory.
+        String overflowUri = "content://example/doc/overflow_nums.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(overflowUri))) {
+            String raw = "TXTMEDRAFT1\n"
+                    + "uri=" + toHexUtf8(overflowUri) + "\n"
+                    + "baseSize=99999999999999999999999999999\n"
+                    + "baseModified=-99999999999999999999999999999\n"
+                    + "savedAt=99999999999999999999999999999\n"
+                    + "---\n"
+                    + "ok";
+            out.write(raw.getBytes(StandardCharsets.UTF_8));
+        }
+        FileStore.Draft overflow = store.loadDraft(overflowUri);
+        assertNotNull(overflow);
+        assertEquals(-1L, overflow.baseSize);
+        assertEquals(-1L, overflow.baseModified);
+        assertEquals(0L, overflow.savedAt);
+        assertEquals("ok", overflow.text);
+
+        // 3. Invalid uri= followed by valid uri=, duplicate baseSha256=, and corrupted baseSha256.
+        String badThenGoodUri = "content://example/doc/bad_then_good_uri.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(badThenGoodUri))) {
+            out.write(("TXTMEDRAFT1\nuri=zz\nuri=" + toHexUtf8(badThenGoodUri) + "\n---\nbody")
+                    .getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(badThenGoodUri));
+
+        String dupShaUri = "content://example/doc/dup_sha.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(dupShaUri))) {
+            out.write(("TXTMEDRAFT1\nuri=" + toHexUtf8(dupShaUri)
+                    + "\nbaseSha256=tampered\nbaseSha256=" + FileStore.sha256Hex(baseText)
+                    + "\n---\nbody").getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(dupShaUri));
+
+        String corruptShaUri = "content://example/doc/corrupt_sha.txt";
+        store.saveDraft(new FileStore.Draft(
+                corruptShaUri, "corrupt_sha.txt", "not_a_real_sha256", 10L, 2L, 50L, "edited"));
+        assertEquals(
+                FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED,
+                FileStore.DraftStore.evaluateRecovery(
+                        store.loadDraft(corruptShaUri), baseText, 10L, true).action);
+    }
+
+    @Test
+    public void oversizedDraftAndMassiveInvalidHeaderFilesAreRejectedBoundedlyWithoutAffectingValidDrafts()
+            throws Exception {
+        File dir = temp.newFolder("oversized_bounds");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        // 1. Valid draft slightly above MAX_EDITABLE_BYTES (e.g. 5 MiB + edits) must remain recoverable.
+        String editablePlusUri = "content://example/doc/five_mb_plus_edit.txt";
+        byte[] fiveMbPlusBytes = new byte[(int) FileStore.MAX_EDITABLE_BYTES + 128];
+        java.util.Arrays.fill(fiveMbPlusBytes, (byte) 'a');
+        String fiveMbPlusText = new String(fiveMbPlusBytes, StandardCharsets.UTF_8);
+        store.saveDraft(new FileStore.Draft(
+                editablePlusUri, "large_ok.txt", "sha_ok", 100L, FileStore.MAX_EDITABLE_BYTES,
+                300L, fiveMbPlusText));
+        FileStore.Draft recoveredLarge = store.loadDraft(editablePlusUri);
+        assertNotNull(recoveredLarge);
+        assertEquals(fiveMbPlusText.length(), recoveredLarge.text.length());
+
+        // 2. Draft exceeding MAX_DRAFT_BYTES (16 MiB + 1 byte) must be rejected without crashing or losing valid drafts.
+        String tooHugeUri = "content://example/doc/too_huge_draft.txt";
+        File tooHugeFile = store.draftFile(tooHugeUri);
+        try (RandomAccessFile raf = new RandomAccessFile(tooHugeFile, "rw")) {
+            raf.write(("TXTMEDRAFT1\nuri=" + toHexUtf8(tooHugeUri) + "\n---\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            raf.setLength(FileStore.DraftStore.MAX_DRAFT_BYTES + 1L);
+        }
+        assertNull(store.loadDraft(tooHugeUri));
+
+        // 3. Huge invalid-magic file (> 16 MiB) and 64 KB invalid-header file are rejected cleanly.
+        String hugeBadMagicUri = "content://example/doc/huge_bad_magic.txt";
+        try (RandomAccessFile raf = new RandomAccessFile(store.draftFile(hugeBadMagicUri), "rw")) {
+            raf.write("BAD_MAGIC_HEADER\n".getBytes(StandardCharsets.UTF_8));
+            raf.setLength(64L * 1024L * 1024L);
+        }
+        assertNull(store.loadDraft(hugeBadMagicUri));
+
+        String longUnterminatedUri = "content://example/doc/long_unterminated.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(longUnterminatedUri))) {
+            out.write(("TXTMEDRAFT1\nuri=" + toHexUtf8(longUnterminatedUri) + "\nno_end=")
+                    .getBytes(StandardCharsets.UTF_8));
+            out.write("x".repeat(32 * 1024).getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(longUnterminatedUri));
+
+        // 4. Directory spoofing a .draft filename fails gracefully without crashing listDrafts().
+        String dirDraftUri = "content://example/doc/dir_as_draft.txt";
+        assertTrue(store.draftFile(dirDraftUri).mkdir());
+        assertNull(store.loadDraft(dirDraftUri));
+
+        List<FileStore.Draft> valid = store.listDrafts();
+        assertEquals(1, valid.size());
+        assertEquals(editablePlusUri, valid.get(0).uri);
+        assertEquals(fiveMbPlusText.length(), valid.get(0).text.length());
     }
 }
