@@ -1,4 +1,4 @@
-# txtme — Release Preparation (TXTME-PHASE-24)
+# txtme — Release Preparation (TXTME-PHASE-36)
 
 > **Status: NOT READY FOR GOOGLE PLAY SUBMISSION.**
 >
@@ -90,8 +90,10 @@
 >
 > **Phase 35 verdict: PARTIAL — independent security review of `TXTMEDRAFT2`, legacy downgrade handling, and recovery integrity identified and fixed a confirmed `TXTMEDRAFT2 -> TXTMEDRAFT1` version-downgrade bypass in `FileStore.DraftStore.readDraftFile()` by rejecting `bodyBytes` and `bodySha256` integrity keys whenever the magic header is `TXTMEDRAFT1` (`!isV2 -> return null`), while keeping genuine legacy `TXTMEDRAFT1` drafts (including reordered headers and unknown optional keys) readable (`integrityVerified = false`). Added 7 deterministic JVM regression tests in `DraftStoreTest.java` (176/176 non-cached JVM tests passing, lint 0 errors / 12 warnings, `assembleDebug` 85,970 B / `assembleRelease` 49,808 B unsigned / `bundleRelease` 76,112 B unsigned / `compile_applet` passing, 0 permissions, 0 runtime dependencies, 4 top-level Java classes only). Android runtime verification remains NOT PERFORMED and personal-use readiness remains NOT YET VERIFIED.**
 >
+> **Phase 36 verdict: PARTIAL — completed Final Integration & Requirements Audit (`TXTME-PHASE-36-FINAL-INTEGRATION-REQUIREMENTS-AUDIT`) across all 4 Java classes, manifest, build config, resources, test suites, and documentation (`AGENTS.md`, `PLAN.md`, `docs/RELEASE.md`) with zero production defects requiring code edits and zero production/test modifications. Resolved stale header/project-structure notes in `PLAN.md` and `docs/RELEASE.md`, verified full non-cached execution (176/176 JVM tests, lint 0 errors / 12 warnings, `compile_applet` passing, `assembleDebug` 85,970 B / `assembleRelease` 49,808 B unsigned / `bundleRelease` 76,112 B unsigned, 0 merged manifest permissions/services), and documented explicit blockers for Phase 37 (`INDEPENDENT_REVIEW_BLOCKED` pending an external reviewer distinct from the Phase 35 implementer) and Phase 38 (owner Android 12 device runtime acceptance). Personal-use readiness remains NOT YET VERIFIED.**
+>
 > The Release APK and AAB are **unsigned**. Device verification is **PARTIAL —
-> historical emulator API 30 only (Phase 19–21); Phase 22R–35 runtime checks BLOCKED/DEFERRED**.
+> historical emulator API 30 only (Phase 19–21); Phase 22R–36 runtime checks BLOCKED/DEFERRED**.
 > Store assets, privacy-policy publication, and Play declarations require owner
 > action. This document is a preparation record, not a submission approval.
 
@@ -2199,6 +2201,62 @@ Hello world
 
 - **Android runtime verification:** **NOT PERFORMED** (physical device Android 12+, API 21 runtime, live APK upgrade over existing `TXTMEDRAFT1` drafts, `SIGKILL` / `am kill` process-death recovery, SAF `Save copy` / revocation, TalkBack traversal, Arabic IME/clipboard, and release signing remain deferred).
 - **Personal-use readiness verdict:** **NOT YET VERIFIED**.
+
+---
+
+## 36. Phase 36 Final Integration & Requirements Audit (`TXTME-PHASE-36-FINAL-INTEGRATION-REQUIREMENTS-AUDIT`, 2026-12-14)
+
+**Status: PARTIAL — full integration, requirements compliance, architectural constraint, and documentation consistency audit completed with zero confirmed production defects and zero production/test changes; Phase 37 independent reviewer separation and Phase 38 Android 12 runtime acceptance remain open blockers before `DONE — READY FOR PERSONAL USE`.**
+
+### 1. Audit scope, isolation & baseline facts
+
+- **Project & isolation:** Strictly limited to `txtme` (`com.txtme.app`, workspace `/app/applet`, `.git` `NOT AVAILABLE`). Zero inspection or modification of `OpenHandBot`, `Zulti Predictor`, or unrelated projects.
+- **No production changes:** Zero edits to `app/src/main/**`, `app/src/test/**`, `AndroidManifest.xml`, `app/build.gradle`, `gradle.properties`, or `proguard-rules.pro` (only documentation synchronization in `AGENTS.md`, `PLAN.md`, and `docs/RELEASE.md`).
+- **Evidence classification rule:** All items below separate `Source-inspected`, `JVM-tested`, `Build-verified`, `Android-runtime-verified` (none in Phase 36; historical API 30 Phase 19–21 checks explicitly noted as pre-Phase-25), `Blocked`, and `Not tested`.
+
+### 2. End-to-end requirements compliance matrix
+
+| Requirement area | Implementation verified (`Source-inspected`) | Automated evidence (`JVM-tested` / `Build-verified`) | Current Android runtime status |
+| --- | --- | --- | --- |
+| Create `.txt`, open, edit, autosave | `MainActivity.createFile` (`uniqueName`), `EditorActivity` 2000ms `Debouncer`, serialized `writeExecutor`/`writeLock`/`writeGeneration`, sync `saveSyncOnPause()` on `onPause`/`onDestroy`. No dedicated manual Save button (autosave + sync-on-pause matches `PLAN.md` §3). | `DebouncerTest` (6), `FileStoreTest` (`uniqueName`), `DraftStoreTest` (`DraftCoordinator`) | Historical API 30 passed (Phase 19–21); post-Phase-35 **Not tested** (deferred to Phase 38) |
+| List `.txt`, SAF tree picker & persistence, folder loss | `MainActivity.pickFolder` (`ACTION_OPEN_DOCUMENT_TREE` + `takePersistable`), `isTreeAccessible`, `folder_unavailable` reset flow. | `FileStoreTest` (sorting, `.txt` filtering) | Historical API 30 passed; post-Phase-35 **Not tested** (Phase 38) |
+| Rename, delete, empty files, duplicates | `FileStore.rename` (`requireRenamed` throws `IOException` on `null`), `FileStore.delete`, `uniqueName` case-insensitive suffixing (` (1).txt`), zero-byte empty file handling. | `FileStoreTest` (`requireRenamed`, `uniqueName`), `DraftStoreTest` (empty body `bodyBytes=0`) | Historical API 30 passed; post-Phase-35 **Not tested** (Phase 38) |
+| Search by filename & content | `FileStore.search`: depth `<= 3`, `<= 2MB` content read (`MAX_CONTENT_SEARCH_BYTES`), hidden dirs skipped, `~160`-char `snippet`, filename matches before content then newest, `dedupeByUri`, `Cancellation`, `MainActivity` 250ms debounce & `loadGeneration`. | `SearchTest` (25), `SearchPerformanceTest` (2) | Historical API 30 (name/content EN; Arabic IME **Not tested**); post-Phase-35 **Not tested** (Phase 38) |
+| Sharing & external intents (`VIEW`, `EDIT`, `SEND`) | `MainActivity.handleIntent` (`VIEW`/`EDIT` `isTextMime`, `SEND` priority `EXTRA_TEXT` > `ClipData` > `EXTRA_STREAM`, async write + cleanup, `onRetainNonConfigurationInstance` + `STATE_INTENT_HANDLED`); `EditorActivity.share` (`MAX_SHARE_TEXT_CHARS=100_000`, `EXTRA_STREAM` + read grant). | `IntegrationTest` (5), `FontAndSharingTest` (4: `canShareTextInline`) | Historical API 30 passed; post-Phase-35 **Not tested** (Phase 38) |
+| Fonts, themes, RTL, EN/AR, UTF-8, accessibility | `Prefs` (`10–32sp` clamped, monospace, System/Light/Dark + `recreate`), `values-v29/styles.xml` (`forceDarkAllowed=false`), `supportsRtl="true"`, `ic_back` `autoMirrored`, `en`/`ar` strings, 48dp touch targets, `labelFor`, `AccessibilityDelegate`, `ACCESSIBILITY_LIVE_REGION_POLITE`. | `FontAndSharingTest` (4), `AccessibilityResourcesTest` (4), `FileStoreEdgeTest` (UTF-8 2/3/4-byte) | Historical API 30 partial (no TalkBack/clipboard round-trip); post-Phase-35 **Not tested** (Phase 38) |
+| 5MB limit, `>5MB` read-only, 16K paged editor | `MAX_EDITABLE_BYTES=5MB`, `readUtf8` byte-safe truncation, `exceedsEditableLimit(size, truncated)`, `usesPagedEditor` (`>256KB` or line `>16KB`), `PageBuffer` surrogate-safe 16K slicing & merge on turn/save. | `EditorActivityTest` (8), `FileStoreEdgeTest` (10) | Historical API 30 passed (Phase 20–21); post-Phase-35 **Not tested** (Phase 38) |
+| Save cycle, `TXTMEDRAFT1`/`TXTMEDRAFT2`, recovery & consumer safety | `draftDebouncer` (400ms) -> `DraftCoordinator` (`guard` + `generation`) -> `DraftStore.saveDraft` (`TXTMEDRAFT2` atomic `.tmp -> FD.sync() -> renameTo`), `onSyncSaveFailure` sync draft fallback, `TXTMEDRAFT1` read-only + lazy copy-on-edit migration, downgrade rejection (`!isV2` for `bodyBytes`/`bodySha256`), `evaluateRecovery` (`NONE`/`SOURCE_UNAVAILABLE`/`ALREADY_SYNCED`/`RESTORE_CLEAN`/`CONFLICT_EXTERNAL_MODIFIED`), `Save copy` (`REQ_SAVE_COPY`) serialized delete, `MainActivity.checkPendingDraftsAsync` `resumed` guard. Rejected drafts never enter restore/delete/SAF-overwrite paths. | `DraftStoreTest` (91 tests across Phases 25–35) | **Not tested** on Android device/emulator (deferred to Phase 38; unexecuted since Phase 25 draft feature creation) |
+
+### 3. Architectural & policy constraint verification
+
+- **Toolchain & SDKs (`Source-inspected` + `Build-verified`):** Java 17 source/target compatibility, `minSdk 21`, `targetSdk 36`, `compileSdk 36`, `minifyEnabled true`, `shrinkResources true`, `localeFilters += ['en', 'ar']`, `android.useAndroidX=false`. All API 21 compatibility guards verified by source inspection (including `Build.VERSION_CODES.TIRAMISU` guard for `OnBackInvokedCallback`, `values-v29` for `forceDarkAllowed`, API 21 `DocumentsContract`/`Material` themes); **source inspection does not substitute for API 21 runtime testing**.
+- **Manifest & dependencies (`Build-verified`):** Merged release manifest contains **0** `<uses-permission>` entries, **0** `<service>` declarations, exported `MainActivity` only, and `android:allowBackup="false"`. `app/build.gradle` declares `0` runtime dependencies (`junit:junit:4.13.2` `testImplementation` only).
+- **4-class cap (`Source-inspected`):** Production Java source remains strictly 4 top-level files (`MainActivity.java`, `EditorActivity.java`, `FileStore.java`, `Prefs.java`).
+
+### 4. Documentation consistency review
+
+- **Inconsistencies identified & resolved:**
+  1. `PLAN.md` top status summary referenced Phase 34 (`169/169`) while Table 8 & Section 10 were at Phase 35; updated header to Phase 36 (`176/176`).
+  2. `PLAN.md` §2 listed `targetSdk` as provisionally `35` while `app/build.gradle` enforces `36`; clarified in `PLAN.md` §2.
+  3. `PLAN.md` §5/§6 listed initial Phase 1 layout/autosave placeholders (`.github/workflows/build.yml`, `privacy-policy.md`, `store-listing.md`, `values-night/colors.xml`, `xml/backup_rules.xml`); updated §5 autosave flow and added a factual repository-alignment note under §6 without rewriting Phase 1 checklists.
+  4. `docs/RELEASE.md` title still read `(TXTME-PHASE-24)`; updated to `(TXTME-PHASE-36)`.
+
+### 5. Fresh non-cached verification evidence (`TXTME-PHASE-36`)
+
+- **Command executed:** `./gradlew :app:testDebugUnitTest --rerun-tasks :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` (exit `0`, `BUILD SUCCESSFUL`) + `compile_applet` (`Build succeeded - the applet is compiled`).
+- **JVM test XML totals (`app/build/test-results/testDebugUnitTest/TEST-*.xml`):** **176 total, 176 passed, 0 skipped, 0 failures, 0 errors** (`DraftStoreTest` 91, `SearchTest` 25, `FileStoreTest` 21, `FileStoreEdgeTest` 10, `EditorActivityTest` 8, `DebouncerTest` 6, `IntegrationTest` 5, `AccessibilityResourcesTest` 4, `FontAndSharingTest` 4, `SearchPerformanceTest` 2).
+- **Lint (`app/build/reports/lint-results-debug.html`):** **0 errors, 12 warnings** (`AndroidGradlePluginVersion` 1, `DataExtractionRules` 1, `Recycle` 2, `Overdraw` 3, `MonochromeLauncherIcon` 1, `Autofill` 2, `SetTextI18n` 2).
+- **Artifacts (byte-for-byte identical to Phase 35):**
+  - Debug APK (`app/build/outputs/apk/debug/app-debug.apk`): **85,970 bytes**, SHA-256 `ce46d121023be35e8457643fb4938f8a265955eebad12368dc29d1e1a0e7545c` (`com.txtme.app.debug`, `1.0.0-debug`, Debug-signed).
+  - Release APK (`app/build/outputs/apk/release/app-release-unsigned.apk`): **49,808 bytes**, SHA-256 `f4ed9fa693aaf7cde010c237bad6bc5253534356bbd18077b2ddc34a3c36313b` (`com.txtme.app`, `1.0.0`, **Unsigned**).
+  - Release AAB (`app/build/outputs/bundle/release/app-release.aab`): **76,112 bytes**, SHA-256 `160368ad16bf0fe82b926e4629e1d53b7f5d5d3447ed7b7ab7bf29084e609953` (**Unsigned**).
+
+### 6. Gap report & blockers before Phase 37–40
+
+1. **Gap / Blocker 1 — Phase 37 Reviewer Independence (`INDEPENDENT_REVIEW_BLOCKED`):** The current agent implemented Phase 34/35 changes; per Phase 37's independence requirement, a separate external reviewer/session must review `DraftStore` (V1/V2 + Phase 35 downgrade fix), digest/UTF-8 order, `DraftCoordinator`, SAF/Save-copy cleanup, `.tmp`/`DirState`, unkeyed SHA-256 threat boundaries, and API 21 source compatibility before Phase 37 can pass.
+2. **Gap / Blocker 2 — Phase 38 Android Runtime Acceptance (`NOT TESTED`):** Post-Phase-25 durable draft recovery (`TXTMEDRAFT1`->`TXTMEDRAFT2`, corruption rejection, `force-stop` vs OS kill, SAF failure/revocation, `Save copy`), TalkBack/clipboard round-trip, Arabic search IME, and API 21/Android 12 device execution have zero post-Phase-21 runtime evidence and await owner execution on the Android 12 device.
+3. **Gap / Blocker 3 — Phase 40 Personal-Use Package Signing (`Unsigned`):** `app-release-unsigned.apk` (`com.txtme.app`) cannot be installed directly on Android without signing; `app-debug.apk` uses `com.txtme.app.debug`. Remains unsigned per owner instruction until final handover signing decision.
+4. **Personal-use readiness verdict:** **`NOT YET VERIFIED`**.
 
 
 

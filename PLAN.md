@@ -1,7 +1,7 @@
 # خطة تطبيق txtme — الخطة المكتملة
 
-> **آخر تحديث:** 2026-12-12
-> **الحالة العامة:** 🟨 قيد التنفيذ — المرحلة 34 (تنفيذ صيغة `TXTMEDRAFT2` بسلامة متن `bodyBytes` + `bodySha256` والترحيل الكسول المتوافق خلفيًا من `TXTMEDRAFT1` في `FileStore.DraftStore`، مع +30 اختبار JVM حتميًا: **169/169** نجاحًا غير مخبّأ، Lint **0 أخطاء / 12 تحذيرًا**، بناء debug 85,931 / release 49,820 / AAB 76,131 بايت و`compile_applet` ناجحة، 0 صلاحيات، 4 كلاسات Java فقط) مكتملة على مستوى الكود واختبارات JVM؛ التحقق على Android ما زال مؤجَّلًا (`NOT PERFORMED`)، والجاهزية الشخصية **NOT YET VERIFIED**
+> **آخر تحديث:** 2026-12-14
+> **الحالة العامة:** 🟨 قيد التنفيذ — المرحلة 36 (`TXTME-PHASE-36` — تدقيق التكامل النهائي والمتطلبات الشامل بعد تحصين `TXTMEDRAFT2` في Phase 35): تطابق الميزات المعمارية والأربع كلاسات وصفر صلاحيات وتبعيات التشغيل مؤكد مصدريًا، والنتائج غير المخبّأة مؤكدة (**176/176** اختبار JVM، Lint **0 أخطاء / 12 تحذيرًا**، Debug `85,970` / Release unsigned `49,808` / AAB unsigned `76,112` بايت، و`compile_applet` ناجحة) دون تعديلات إنتاجية؛ تبقى المراجعة المستقلة الحقيقية لـ Phase 37 (`INDEPENDENT_REVIEW_BLOCKED` لحين مراجع منفصل) واختبارات Android 12 الفعلية في Phase 38 (`NOT PERFORMED`) مؤجّلة، والجاهزية الشخصية **NOT YET VERIFIED**
 
 هذا المستند هو الخطة الرسمية لتطبيق **txtme**. يبدأ بالخطة المبدئية ثم يوسّعها إلى خطة
 مكتملة مقسّمة إلى مراحل وأقسام، ولكل قسم مهام ومعايير قبول وحالة يتم تحديثها عند
@@ -61,7 +61,7 @@ txtme تطبيق أندرويد صغير لإنشاء ملفات `.txt` وقرا
 | الأيقونة | صفحة بيضاء بركن مطوي وثلاثة أسطر على خلفية تيل | تصميم أصلي بصياغة Vector؛ قابل للاستبدال بشعار |
 | اللغات | الإنجليزية (الافتراضية) والعربية | كل لغة إضافية تزيد الحجم قليلًا |
 | أدنى إصدار | أندرويد 5.0 (API 21) | أقدم إصدار يدعم واجهات المجلدات (SAF) التي نعتمد عليها |
-| الإصدار المستهدف | أحدث رقم تشترطه بلاي وقت النشر | يُراجَع في Play Console قبل البناء النهائي (مبدئيًا 35) |
+| الإصدار المستهدف | أحدث رقم تشترطه بلاي وقت النشر | مبدئيًا 35؛ والمطبّق حاليًا في `app/build.gradle` هو `targetSdk 36` (`compileSdk 36`) |
 
 ---
 
@@ -134,8 +134,7 @@ MainActivity ── يستخدم ──> FileStore   (عمليات SAF: سرد/�
 | `FileStore` | غلاف حول `DocumentsContract` وعمليات SAF: `list()`، `read()`، `write()`، `create()`، `rename()`، `delete()`، `search()` |
 | `Prefs` | واجهة آمنة للتفضيلات مع قيم افتراضية |
 
-**تدفق الحفظ التلقائي:** `TextWatcher` ← جدولة `Handler.postDelayed(2000)` ← `write()`،
-مع إلغاء الجدولة عند الكتابة المتكررة، وحفظ فوري في `onPause()`.
+**تدفق الحفظ التلقائي والمسودات (المحدّث حتى Phase 35):** `TextWatcher` ← `draftDebouncer` (`400ms` عبر `DraftCoordinator` إلى `DraftStore` بصيغة `TXTMEDRAFT2` ذريًا عبر `.tmp -> FD.sync() -> renameTo`) + `debouncer` (`2000ms` عبر `writeExecutor` و`writeLock` إلى SAF)، وحفظ فوري متزامن في `onPause()`/`onDestroy()` (`saveSyncOnPause`) مع حفظ مسودة فوري عند تعذر كتابة SAF وحذفها عند تطابق النص المحفوظ.
 
 **تدفق الوضع الليلي:** `Prefs` (نظام/فاتح/داكن) ← إن كان "نظام" نقرأ
 `uiMode & UI_MODE_NIGHT_MASK` ← `setTheme(Theme.Txtme.Light أو Dark)` قبل
@@ -186,6 +185,8 @@ txtme/
         mipmap-anydpi-v26/ic_launcher.xml
         xml/backup_rules.xml
 ```
+
+> **ملاحظة مطابقة المستودع الفعلي (تدقيق Phase 36):** الشجرة أعلاه تمثّل التصميم المبدئي في المرحلة 1. في المستودع الفعلي الحالي، يوثّق `docs/RELEASE.md` (بدل `privacy-policy.md`/`store-listing.md`) تقارير الإصدار، ولا تُستعمل `.github/workflows/build.yml` أو `values-night/colors.xml` أو `xml/backup_rules.xml` (`android:allowBackup="false"` في `AndroidManifest.xml`)، بينما توجد موارد إضافية فعلية مثل `values-v29/styles.xml` و`ic_back.xml` و`ic_close.xml` و`ic_code.xml` و`ic_file.xml` و`ic_share.xml` و`mipmap-anydpi/ic_launcher.xml` و10 ملفات اختبارات JVM في `app/src/test/java/com/txtme/app/`، وتبقى شيفرة الإنتاج محصورة في الكلاسات الأربع فقط.
 
 ---
 
@@ -1203,6 +1204,7 @@ txtme/
 | TXTME-PHASE-33 | تصميم سلامة متن المسودات وتقييم الترحيل المتوافق خلفيًا | 🟨 PARTIAL (تصميم فقط بلا تنفيذ إنتاجي) — تحليل 18 سيناريو، مقارنة 3 بدائل (`A`/`B`/`C`)، التوصية بـ `TXTMEDRAFT2` (`bodyBytes` + `bodySha256`) مع قراءة `TXTMEDRAFT1` وترحيل كسول عند الحفظ، ومصفوفة 30 اختبارًا في `docs/RELEASE.md` §33؛ خط الأساس **139/139** وLint 0/12؛ تشغيل Android مؤجّل (`NOT PERFORMED`) |
 | TXTME-PHASE-34 | تنفيذ `TXTMEDRAFT2` لسلامة المتن والترحيل المتوافق خلفيًا | 🟨 PARTIAL — تنفيذ `TXTMEDRAFT2` (`bodyBytes` + `bodySha256` + `MessageDigest` تدفقي + `Draft.integrityVerified`) مع قراءة `TXTMEDRAFT1` وترحيل كسول عند `saveDraft` دون حذف `.draft` التالفة؛ +30 اختبار JVM (`169/169`، `DraftStoreTest` 84)، Lint 0/12، release 49,820 B؛ تشغيل Android مؤجّل (`NOT PERFORMED`) |
 | TXTME-PHASE-35 | مراجعة أمنية وتحصين `TXTMEDRAFT2` ومعالجة خفض الإصدار وسلامة الاسترداد | 🟨 PARTIAL — إصلاح ثغرة خفض الإصدار `TXTMEDRAFT2 -> TXTMEDRAFT1` بحظر `bodyBytes`/`bodySha256` داخل `TXTMEDRAFT1` مع بقاء التراث الأصلي مقروءًا؛ +7 اختبارات انحدار حتمية (`176/176`، `DraftStoreTest` 91)، Lint 0/12، debug 85,970 / release 49,808 / AAB 76,112 B؛ تشغيل Android مؤجّل (`NOT PERFORMED`) |
+| TXTME-PHASE-36 | تدقيق التكامل النهائي والمتطلبات الشامل (`Final Integration & Requirements Audit`) | 🟨 PARTIAL — مطابقة شاملة للمتطلبات والعمارة ودورة الحفظ ومسودات `TXTMEDRAFT1`/`TXTMEDRAFT2` ومزامنة الوثائق دون تغييرات إنتاجية؛ **176/176** اختبار JVM، Lint 0/12، debug `85,970` / release `49,808` / AAB `76,112` B و`0` صلاحيات؛ الموانع الموثقة: مراجع مستقل للـ Phase 37 واختبار Android 12 الفعلي في Phase 38 (`NOT TESTED`) |
 | 6 | التكامل مع التطبيقات | 🟨 مكتمل التنفيذ — تحقق الجهاز معلّق |
 | 7 | البناء والتحسين | 🟨 مكتمل التدقيق — Notion غير متاح |
 | 8 | الجودة والاختبار | 🟨 مكتمل التدقيق — جهاز/Notion معلّق |
@@ -1265,6 +1267,7 @@ txtme/
 | 2026-12-12 | TASK TXTME-PHASE-33 (تصميم سلامة متن المسودات وتقييم الترحيل المتوافق خلفيًا): تحليل 18 سيناريو تلف/فشل، مقارنة 3 بدائل (`A`/`B`/`C`)، التوصية بالبديل **B** (`TXTMEDRAFT2` بحقلَي `bodyBytes` و`bodySha256` إلزاميين مع إبقاء قراءة `TXTMEDRAFT1` والترحيل الكسول عند الكتابة)، آلة حالات الترحيل، ومصفوفة 30 اختبارًا (`T01–T30`) في `docs/RELEASE.md` §33؛ بلا تعديل على كود الإنتاج/الاختبارات/الإعدادات؛ خط الأساس 139/139 وLint 0/12 مؤكد؛ Android runtime **NOT PERFORMED**؛ الجاهزية **NOT YET VERIFIED** |
 | 2026-12-12 | TASK TXTME-PHASE-34 (تنفيذ `TXTMEDRAFT2` لسلامة المتن والترحيل المتوافق خلفيًا): تنفيذ `TXTMEDRAFT2` (`bodyBytes` + `bodySha256` ست عشري صغير + `MessageDigest` تدفقي + `Draft.integrityVerified`) في `FileStore.DraftStore` مع قراءة `TXTMEDRAFT1` غير المتلفة وترحيل كسول إلى `TXTMEDRAFT2` عند الحفظ وحفظ `.draft` التالفة والمجهولة دون حذف صامت؛ +30 اختبار JVM حتميًا في `DraftStoreTest` (`84` فيها؛ إجمالي **169/169** غير مخبّأ)، Lint 0 أخطاء / 12 تحذيرًا، بناء debug 85,931 / release 49,820 / AAB 76,131 بايت و`compile_applet` ناجحة، 0 صلاحيات؛ Android runtime **NOT PERFORMED**؛ الجاهزية **NOT YET VERIFIED** |
 | 2026-12-12 | TASK TXTME-PHASE-35 (مراجعة أمنية وتحصين `TXTMEDRAFT2` ومعالجة خفض الإصدار وسلامة الاسترداد): اكتشاف وإصلاح ثغرة خفض الإصدار `TXTMEDRAFT2 -> TXTMEDRAFT1` في `FileStore.DraftStore.readDraftFile()` بحيث يرفض وجود `bodyBytes`/`bodySha256` في ترويسة `TXTMEDRAFT1` دون المساس بمسودات `TXTMEDRAFT1` التراثية؛ +7 اختبارات JVM حتمية في `DraftStoreTest` (`91` فيها؛ إجمالي **176/176** غير مخبّأ)، Lint 0 أخطاء / 12 تحذيرًا، بناء debug 85,970 / release 49,808 / AAB 76,112 بايت و`compile_applet` ناجحة، 0 صلاحيات؛ Android runtime **NOT PERFORMED**؛ الجاهزية **NOT YET VERIFIED** |
+| 2026-12-14 | TASK TXTME-PHASE-36 (تدقيق التكامل النهائي والمتطلبات الشامل): فحص وحدة متكامل لـ `MainActivity`/`EditorActivity`/`FileStore`/`Prefs`، والمانيفست، والموارد، والوثائق (`AGENTS.md`/`PLAN.md`/`docs/RELEASE.md`) دون أي تعديل إنتاجي؛ معالجة التناقضات التوثيقية في `PLAN.md` و`docs/RELEASE.md`؛ توثيق مصفوفة المتطلبات والفجوات؛ تأكيد **176/176** اختبار JVM غير مخبّأ، Lint 0/12، debug `85,970` / release `49,808` / AAB `76,112` بايت، `0` صلاحيات/تبعيات تشغيل؛ موانع المرحلة التالية: مراجع مستقل لـ Phase 37 + تشغيل Android 12 الفعلي في Phase 38؛ الجاهزية **NOT YET VERIFIED** |
 
 ---
 
