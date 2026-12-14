@@ -86,8 +86,12 @@
 >
 > **Phase 33 verdict: PARTIAL (DESIGN & ASSESSMENT ONLY — zero production code, tests, dependencies, permissions, build config, or stored drafts modified) — analyzed 18 threat/failure scenarios against `TXTMEDRAFT1`, evaluated 3 integrity approaches (A: optional keys inside `TXTMEDRAFT1`, B: `TXTMEDRAFT2` with mandatory `bodyBytes` + `bodySha256`, C: versioned extensible envelope), and recommended Approach B (`TXTMEDRAFT2`) with read-only legacy `TXTMEDRAFT1` support, lazy copy-on-edit migration, non-destructive corruption handling, rollback safety, and a 30-case test matrix (`T01–T30`). Verified intact baseline directly: 139/139 JVM tests, lint 0 errors / 12 warnings, 0 permissions, 0 runtime dependencies. Implementation is NOT started; Android runtime verification remains NOT PERFORMED and personal-use readiness remains NOT YET VERIFIED.**
 >
+> **Phase 34 verdict: PARTIAL — implemented the approved `TXTMEDRAFT2` body integrity format (`bodyBytes` + lowercase 64-hex `bodySha256`, streaming `MessageDigest("SHA-256")` + `MessageDigest.isEqual`, strict UTF-8 `CodingErrorAction.REPORT`, `Draft.integrityVerified`) with read-only `TXTMEDRAFT1` backward compatibility, lazy copy-on-edit migration in `FileStore.DraftStore.saveDraft()`, and non-destructive rejection of corrupted/unknown drafts. Added 30 deterministic JVM regression and fault-injection tests in `DraftStoreTest.java` (169/169 non-cached JVM tests passing, lint 0 errors / 12 warnings, `assembleDebug` 85,931 B / `assembleRelease` 49,820 B unsigned / `bundleRelease` 76,131 B unsigned / `compile_applet` passing, 0 permissions, 0 runtime dependencies, 4 top-level Java classes only). Android runtime verification remains NOT PERFORMED and personal-use readiness remains NOT YET VERIFIED.**
+>
+> **Phase 35 verdict: PARTIAL — independent security review of `TXTMEDRAFT2`, legacy downgrade handling, and recovery integrity identified and fixed a confirmed `TXTMEDRAFT2 -> TXTMEDRAFT1` version-downgrade bypass in `FileStore.DraftStore.readDraftFile()` by rejecting `bodyBytes` and `bodySha256` integrity keys whenever the magic header is `TXTMEDRAFT1` (`!isV2 -> return null`), while keeping genuine legacy `TXTMEDRAFT1` drafts (including reordered headers and unknown optional keys) readable (`integrityVerified = false`). Added 7 deterministic JVM regression tests in `DraftStoreTest.java` (176/176 non-cached JVM tests passing, lint 0 errors / 12 warnings, `assembleDebug` 85,970 B / `assembleRelease` 49,808 B unsigned / `bundleRelease` 76,112 B unsigned / `compile_applet` passing, 0 permissions, 0 runtime dependencies, 4 top-level Java classes only). Android runtime verification remains NOT PERFORMED and personal-use readiness remains NOT YET VERIFIED.**
+>
 > The Release APK and AAB are **unsigned**. Device verification is **PARTIAL —
-> historical emulator API 30 only (Phase 19–21); Phase 22R–33 runtime checks BLOCKED/DEFERRED**.
+> historical emulator API 30 only (Phase 19–21); Phase 22R–35 runtime checks BLOCKED/DEFERRED**.
 > Store assets, privacy-policy publication, and Play declarations require owner
 > action. This document is a preparation record, not a submission approval.
 
@@ -2067,6 +2071,133 @@ Hello world
 
 - **No production changes:** Zero modifications to `app/src/main/**`, `app/src/test/**`, `AndroidManifest.xml`, `app/build.gradle`, dependencies, permissions, or stored draft files.
 - **Android runtime verification:** **NOT PERFORMED**.
+- **Personal-use readiness verdict:** **NOT YET VERIFIED**.
+
+---
+
+## 34. Phase 34 `TXTMEDRAFT2` body integrity & backward-compatible draft migration (2026-12-12)
+
+**Status: PARTIAL — `TXTMEDRAFT2` format, streaming body verification, legacy `TXTMEDRAFT1` compatibility, lazy copy-on-edit migration, and 30 deterministic JVM tests implemented and verified; Android device/emulator runtime verification remains NOT PERFORMED.**
+
+### 1. Format specification (`TXTMEDRAFT2` vs. `TXTMEDRAFT1`)
+
+| Aspect | `TXTMEDRAFT1` (legacy read-only) | `TXTMEDRAFT2` (current writer & strict reader) |
+| --- | --- | --- |
+| Magic header line | `TXTMEDRAFT1` | `TXTMEDRAFT2` |
+| Mandatory keys | `uri=` (hex UTF-8, non-empty, unique) | `uri=` (hex UTF-8, non-empty, unique), `bodyBytes=` (`0..MAX_DRAFT_BYTES`, strict canonical decimal digits, unique), `bodySha256=` (64 lowercase hex chars `[0-9a-f]{64}`, unique) |
+| Metadata keys | `name=`, `baseSha256=`, `baseModified=`, `baseSize=`, `savedAt=` (unique if present); unknown keys skipped | Same optional metadata checks (unique if present); unknown non-integrity keys skipped for forward tolerance |
+| Delimiter | Exact `\n`-terminated `---\n` within `<= MAX_HEADER_BYTES` (`16,384` B) | Same exact `---\n` within `<= MAX_HEADER_BYTES` (`16,384` B) |
+| Total file bound | `0 < fileLen <= MAX_DRAFT_BYTES` (`16 MiB`) and streaming cap `<= 16 MiB` | Same `0 < fileLen <= MAX_DRAFT_BYTES` + `expectedBodyBytes <= MAX_DRAFT_BYTES - pos` |
+| Body verification | Strict UTF-8 (`CodingErrorAction.REPORT`) only | Exact byte count (`actualBodyBytes == bodyBytes`) + incremental `SHA-256` (`MessageDigest.isEqual`) + strict UTF-8 (`CodingErrorAction.REPORT`) |
+| `Draft.integrityVerified` | `false` | `true` |
+
+### 2. Integrity validation & streaming verification
+
+- **Writer (`FileStore.DraftStore.saveDraft`):** Encodes `draft.text` once to UTF-8 `bodyBytes`, hashes those exact bytes via `MessageDigest("SHA-256")` to lowercase 64-hex `bodySha256`, writes the `TXTMEDRAFT2` header and `bodyBytes` to `<sha256(uri)>.tmp`, calls `flush()` and `ops.sync(out)` (tolerating `SyncFailedException` only), and atomically replaces `<sha256(uri)>.draft` via `ops.rename(tmp, target)` under canonical `DirState` `uriLock` + `activeTmps`.
+- **Reader (`FileStore.DraftStore.readDraftFile`):**
+  - Parses headers strictly within `MAX_HEADER_BYTES` (`16 KB`) using `decodeStrictUtf8`; rejects duplicates, negative/leading-zero/non-numeric/overflowing `bodyBytes`, uppercase/short/long/non-hex `bodySha256`, or missing integrity keys in `TXTMEDRAFT2`.
+  - Computes `SHA-256` incrementally (`hitEof` inline over `headerBuf` with zero extra `ByteArrayOutputStream`, or chunked 8 KB streaming capped by `MAX_DRAFT_BYTES` and early abort if `actualBodyBytes > expectedBodyBytes`) and verifies both exact byte count and `MessageDigest.isEqual(...)` **before** constructing `String` via `decodeStrictUtf8`.
+
+### 3. Backward compatibility & copy-on-edit migration policy
+
+- `listDrafts()`, `loadDraft()`, and `evaluateRecovery()` inspect `TXTMEDRAFT1` drafts read-only (`integrityVerified = false`) without deleting or rewriting files on disk or mutating timestamps.
+- Restoring a `TXTMEDRAFT1` draft and saving edits (via `DraftStore.saveDraft()`, `DraftCoordinator.saveAsync()`, or `onSyncSaveFailure()`) writes `TXTMEDRAFT2` atomically via `.tmp -> renameTo`, preserving `uri`, `displayName`, `baseSha256`, `baseModified`, and `baseSize`.
+- Any failure before `renameTo` cleans `.tmp` (or prunes inactive `.tmp` later under `dirLock`) and leaves the prior `TXTMEDRAFT1` draft intact.
+- Successful SAF sync (`deleteDraftIfTextMatches`) deletes matching `TXTMEDRAFT1` or `TXTMEDRAFT2` drafts while leaving newer edits intact; failed deletes return `false`.
+
+### 4. Corruption & unknown-version handling
+
+- Corrupted `TXTMEDRAFT2` files (single-byte valid-UTF-8 mutation, multi-byte codepoint substitution, valid-UTF-8 truncation, trailing append / `0x00`, empty substitution, header `---` shift, stripped/corrupted `bodyBytes`/`bodySha256`, uppercase hex, duplicate keys, malformed UTF-8, filename hash mismatch, oversized files) and unknown future versions (`TXTMEDRAFT3`) return `null` from `readDraftFile`/`loadDraft`, are omitted from `listDrafts()`, classify as `RecoveryAction.NONE` (never `RESTORE_CLEAN` and never eligible for `deleteDraftIfTextMatches`/`ALREADY_SYNCED`), and are **preserved untouched on disk** (never silently deleted).
+
+### 5. Security boundary & remaining architectural assumptions
+
+- Unkeyed `SHA-256` + `bodyBytes` protects against **accidental** storage/I-O corruption, partial writes, truncations, and trailing garbage; it does **not** protect against deliberate tampering by an actor with write access to app-private `filesDir/drafts/` (who could recompute `bodySha256` or alter version headers), which relies on the Android OS UID sandbox and `android:allowBackup="false"`.
+- Same-process `DirState` canonical locking + POSIX same-directory `renameTo` semantics remain scoped to single-process execution without parent-directory `fsync`.
+
+### 6. Verification evidence (`TXTME-PHASE-34`)
+
+- **Isolation & constraints:** Exclusive to `txtme` (`/app/applet`, `.git` `NOT AVAILABLE`); 4 top-level Java classes only (`MainActivity`, `EditorActivity`, `FileStore`, `Prefs`), 0 manifest permissions, 0 runtime dependencies (`junit:junit:4.13.2` test-only), `minSdk 21`, `targetSdk 36`, `compileSdk 36`, `debugConfig` untouched.
+- **Focused suite (`./gradlew :app:testDebugUnitTest --tests com.txtme.app.DraftStoreTest --rerun-tasks`):** exit code `0`, `84` tests, `84` passed (`+30` new deterministic JVM tests; zero `Thread.sleep`).
+- **Full non-cached build, tests, bundle, and lint (`./gradlew :app:testDebugUnitTest --rerun-tasks :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` + `compile_applet`):** exit code `0` (`BUILD SUCCESSFUL` / `Build succeeded - the applet is compiled`).
+- **JVM test XML totals (`app/build/test-results/testDebugUnitTest/TEST-*.xml`):** **169 total, 169 passed, 0 skipped, 0 failures, 0 errors** (`DraftStoreTest` 84, `SearchTest` 25, `FileStoreTest` 21, `FileStoreEdgeTest` 10, `EditorActivityTest` 8, `DebouncerTest` 6, `IntegrationTest` 5, `AccessibilityResourcesTest` 4, `FontAndSharingTest` 4, `SearchPerformanceTest` 2).
+- **Lint (`app/build/reports/lint-results-debug.html`):** **0 errors, 12 warnings** (identical pre-existing baseline warnings).
+- **Measured artifacts (`TXTME-PHASE-34`):**
+
+| Artifact | Path | Bytes | SHA-256 | Signing / Metadata |
+| --- | --- | ---: | --- | --- |
+| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | 85,931 | `e12732d36239dc8d267009b8ed68e7dbdf8b742738f9f5374e41a293febac1ca` | `com.txtme.app.debug`, `1.0.0-debug`, Debug cert |
+| Release APK | `app/build/outputs/apk/release/app-release-unsigned.apk` | 49,820 | `79b82a1dfc81ff0b61b30a7c9a175f15a236e82ed6484e1c35e5e3339641fbf4` | `com.txtme.app`, `1.0.0`, **Unsigned** |
+| Release AAB | `app/build/outputs/bundle/release/app-release.aab` | 76,131 | `4a31c4b802dd1d97fe099074806a0873f08ea8ee0703f3b629979416350266bf` | **Unsigned** |
+
+### 7. Explicitly deferred & personal-use readiness
+
+- **Android runtime verification:** **NOT PERFORMED** (physical device Android 12+, API 21 runtime, live APK upgrade over existing `TXTMEDRAFT1` drafts, `SIGKILL` / `am kill` process-death recovery, SAF `Save copy` / revocation, TalkBack traversal, Arabic IME/clipboard, and release signing remain deferred).
+- **Personal-use readiness verdict:** **NOT YET VERIFIED**.
+
+---
+
+## 35. Phase 35 independent security review & hardening of `TXTMEDRAFT2`, legacy downgrade handling, and recovery integrity (2026-12-12)
+
+**Status: PARTIAL — confirmed `TXTMEDRAFT2 -> TXTMEDRAFT1` downgrade bypass found and fixed minimally in `FileStore.DraftStore.readDraftFile()`, 7 new deterministic JVM regression tests added (`176/176` total passing), full build/bundle/lint verified; Android runtime verification remains NOT PERFORMED.**
+
+### 1. Audit scope & isolation confirmation
+
+- **Project & isolation:** Exclusive to `txtme` (`com.txtme.app`, workspace `/app/applet`, `.git` `NOT AVAILABLE`). Zero inspection or modification of `OpenHandBot`, `Zulti Predictor`, or unrelated datasets.
+- **Architectural invariants preserved:** Java 17, `minSdk 21`, `targetSdk 36`, `compileSdk 36`, 4 top-level Java classes (`MainActivity`, `EditorActivity`, `FileStore`, `Prefs`), `0` manifest permissions, `0` runtime dependencies (`junit:junit:4.13.2` test-only), and `debugConfig` untouched.
+- **Surfaces audited (`Source-inspected`):** `FileStore.DraftStore` (`readDraftFile`, `saveDraft`, `loadDraft`, `listDrafts`, `deleteDraft`, `deleteDraftIfTextMatches`, `evaluateRecovery`, `Draft.integrityVerified`), `EditorActivity.DraftCoordinator`, `EditorActivity` load/restore/save/`Save copy` paths, and `MainActivity.checkPendingDraftsAsync`.
+
+### 2. Confirmed defect & minimal production fix (`TXTMEDRAFT2 -> TXTMEDRAFT1` downgrade bypass)
+
+- **Finding:** Prior to Phase 35, mutating line 1 of a `TXTMEDRAFT2` file from `TXTMEDRAFT2` to `TXTMEDRAFT1` set `isV2 = false` in `FileStore.DraftStore.readDraftFile()`. Because the `bodyBytes` and `bodySha256` branches were gated by `else if (isV2 && "bodyBytes".equals(k))` and `else if (isV2 && "bodySha256".equals(k))`, both integrity keys silently fell through as ignored unknown optional keys. Consequently, a downgraded and body-corrupted `TXTMEDRAFT2` draft (as long as its body remained valid UTF-8) could parse as an accepted `TXTMEDRAFT1` draft (`integrityVerified = false`), trigger `RESTORE_CLEAN` / `CONFLICT_EXTERNAL_MODIFIED` / `ALREADY_SYNCED`, or pass `deleteDraftIfTextMatches()`.
+- **Minimal fix (`app/src/main/java/com/txtme/app/FileStore.java`, lines 1116–1134):** Removed `isV2 &&` from the branch selectors (`else if ("bodyBytes".equals(k))` and `else if ("bodySha256".equals(k))`) and enforced `if (!isV2 || seenBodyBytes) return null;` and `if (!isV2 || seenBodySha256) return null;`.
+- **Compatibility boundary:** Genuine legacy `TXTMEDRAFT1` drafts never emit `bodyBytes` or `bodySha256` and remain 100% readable (`integrityVerified = false`)—including reordered metadata keys and genuine unknown forward-compatible optional keys such as `futureOptionalField=some_value`. Unknown header versions (`TXTMEDRAFT3`, `TXTMEDRAFT0`, etc.) continue to fail closed (`null`) without deleting the on-disk `.draft` file.
+
+### 3. Additional security & recovery properties verified
+
+- **Header/body boundary & strict parsing (`Source-inspected` + `JVM-tested`):**
+  - Magic line (`TXTMEDRAFT1` vs `TXTMEDRAFT2`) matched strictly with `\n` framing and `MAX_HEADER_BYTES = 16,384` B; `MAX_DRAFT_BYTES = 16 MiB` checked before/during reading.
+  - `bodyBytes` parsed by `parseNonNegativeBoundedLong` (rejecting negative signs, `+`, leading zeroes like `05`, non-ASCII digits, and overflow); `bodySha256` parsed by `parseLowercaseSha256Hex` (64 lowercase `[0-9a-f]` chars).
+  - Duplicate metadata keys (`seenUri`, `seenName`, `seenBaseSha256`, `seenBaseModified`, `seenBaseSize`, `seenSavedAt`, `seenBodyBytes`, `seenBodySha256`) fail closed.
+  - Byte-length and constant-time `MessageDigest.isEqual(computedDigest, expectedBodyDigest)` run **before** `decodeStrictUtf8(bodyBytes)` (`CodingErrorAction.REPORT`).
+- **Consumer recovery & coordinator invariants (`Source-inspected` + `JVM-tested`):**
+  - `evaluateRecovery` precedence (`NONE` -> `SOURCE_UNAVAILABLE` -> `truncated` -> `ALREADY_SYNCED` -> `RESTORE_CLEAN` -> `CONFLICT_EXTERNAL_MODIFIED`) rejects corrupted/downgraded/unknown drafts (`null` -> `NONE`) before restoration or deletion can happen, and keeps legacy `TXTMEDRAFT1` read-only on `listDrafts`/`loadDraft`/`evaluateRecovery`.
+  - `EditorActivity.DraftCoordinator` (`guard` + monotonic `generation`) rejects stale async writes—even after restoring a legacy `TXTMEDRAFT1` draft—so a delayed older write cannot downgrade or overwrite a newer `TXTMEDRAFT2` write, and fault-injected `.tmp`/rename/cleanup failures leave existing `TXTMEDRAFT1`/`TXTMEDRAFT2` drafts intact.
+  - `MainActivity.checkPendingDraftsAsync` operates strictly on valid parsed `Draft` entries and never deletes rejected corrupted or downgraded files.
+
+### 4. Security & durability assumptions (unchanged architectural boundaries)
+
+- Unkeyed `SHA-256` + `bodyBytes` detects accidental storage corruption, truncation, appends, boundary shifts, and naive `V2 -> V1` header downgrades; it does **not** defend against a privileged local attacker with write access to `filesDir/drafts/` (who could strip `bodyBytes`/`bodySha256` and set `TXTMEDRAFT1`, or recompute a `TXTMEDRAFT2` digest), which remains bounded by Android's OS UID sandbox and `android:allowBackup="false"`.
+- Same-process canonical `DirState` synchronization and POSIX same-directory `renameTo` semantics remain without parent-directory `fsync` on `minSdk 21`.
+
+### 5. New deterministic JVM regression tests (`DraftStoreTest.java`, lines 4425–4908)
+
+| # | Test method | Verified behavior |
+| --- | --- | --- |
+| 1 | `v2MagicDowngradedToV1WithIntactOrCorruptedBodyIsRejectedAndPreserved` | Downgraded `TXTMEDRAFT2 -> TXTMEDRAFT1` (both intact and valid-UTF-8 corrupted body) returns `null` from `loadDraft`, is omitted by `listDrafts`, classifies `NONE`, and stays preserved on disk |
+| 2 | `v1HeaderWithAnyV2IntegrityKeysIsRejectedWhileGenuineLegacyV1AndUnknownKeysRemainReadable` | `TXTMEDRAFT1` carrying `bodyBytes` alone, `bodySha256` alone, or both fails closed; genuine legacy `TXTMEDRAFT1` (with reordered headers and unknown `futureOptionalField`) loads with `integrityVerified == false` |
+| 3 | `unknownAndPartiallyCorruptedMagicVersionsFailClosedAndStayUntouched` | Unknown/corrupted magic versions (`TXTMEDRAFT3`, `TXTMEDRAFT0`, `TXTMEDRAFT2x`, `TXTMEDRAFT`) fail closed and stay untouched |
+| 4 | `integrityVerifiedFlagAndDeletionGatesStayConsistentAcrossLifecycle` | Verifies `integrityVerified` (`false` on `TXTMEDRAFT1`, `true` after `saveDraft` to `TXTMEDRAFT2`), `deleteDraftIfTextMatches` safety, and non-deletion of corrupted/downgraded files |
+| 5 | `latchGatedCoordinatorCannotOverwriteOrDowngradeNewerV2WithStaleWrite` | Uses `CountDownLatch` in `DraftStore.Ops` to confirm `DraftCoordinator` blocks a stale pre-generation write after `TXTMEDRAFT1 -> TXTMEDRAFT2` migration |
+| 6 | `faultInjectedMigrationAndTempCleanupFailuresPreservePreviousDraft` | Injects `openTemp`, `write`, `sync`, `rename`, and delete failures during `TXTMEDRAFT1 -> TXTMEDRAFT2` migration and verifies prior `.draft` survives intact |
+| 7 | `mixedV1V2DowngradedCorruptV2AndUnknownV3CoexistSafelyAcrossIdempotentEvaluations` | Confirms valid `TXTMEDRAFT1`/`TXTMEDRAFT2` coexist with downgraded/corrupt V2 and `TXTMEDRAFT3` files across repeated `listDrafts`/`evaluateRecovery` passes |
+
+### 6. Verification evidence (`TXTME-PHASE-35`)
+
+- **Focused suite (`./gradlew :app:testDebugUnitTest --tests com.txtme.app.DraftStoreTest --rerun-tasks`):** exit code `0`, `91` tests, `91` passed, `0` skipped, `0` failures, `0` errors (`+7` new deterministic JVM tests; zero `Thread.sleep`).
+- **Full non-cached build, tests, bundle, and lint (`./gradlew :app:testDebugUnitTest --rerun-tasks :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:lint` + `compile_applet`):** exit code `0` (`BUILD SUCCESSFUL` / `Build succeeded - the applet is compiled`).
+- **JVM test XML totals (`app/build/test-results/testDebugUnitTest/TEST-*.xml`):** **176 total, 176 passed, 0 skipped, 0 failures, 0 errors** (`DraftStoreTest` 91, `SearchTest` 25, `FileStoreTest` 21, `FileStoreEdgeTest` 10, `EditorActivityTest` 8, `DebouncerTest` 6, `IntegrationTest` 5, `AccessibilityResourcesTest` 4, `FontAndSharingTest` 4, `SearchPerformanceTest` 2).
+- **Lint (`app/build/reports/lint-results-debug.html`):** **0 errors, 12 warnings** (unchanged baseline: `AndroidGradlePluginVersion` 1, `DataExtractionRules` 1, `Recycle` 2, `Overdraw` 3, `MonochromeLauncherIcon` 1, `Autofill` 2, `SetTextI18n` 2).
+- **Measured artifacts (`TXTME-PHASE-35`):**
+
+| Artifact | Path | Bytes | SHA-256 | Signing / Metadata |
+| --- | --- | ---: | --- | --- |
+| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | 85,970 | `ce46d121023be35e8457643fb4938f8a265955eebad12368dc29d1e1a0e7545c` | `com.txtme.app.debug`, `1.0.0-debug`, `minSdk 21`, Debug cert |
+| Release APK | `app/build/outputs/apk/release/app-release-unsigned.apk` | 49,808 | `f4ed9fa693aaf7cde010c237bad6bc5253534356bbd18077b2ddc34a3c36313b` | `com.txtme.app`, `1.0.0`, `minSdk 21`, **Unsigned** |
+| Release AAB | `app/build/outputs/bundle/release/app-release.aab` | 76,112 | `160368ad16bf0fe82b926e4629e1d53b7f5d5d3447ed7b7ab7bf29084e609953` | **Unsigned** |
+
+### 7. Explicitly deferred & personal-use readiness
+
+- **Android runtime verification:** **NOT PERFORMED** (physical device Android 12+, API 21 runtime, live APK upgrade over existing `TXTMEDRAFT1` drafts, `SIGKILL` / `am kill` process-death recovery, SAF `Save copy` / revocation, TalkBack traversal, Arabic IME/clipboard, and release signing remain deferred).
 - **Personal-use readiness verdict:** **NOT YET VERIFIED**.
 
 

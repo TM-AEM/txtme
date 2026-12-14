@@ -533,10 +533,13 @@ final class FileStore {
     }
 
     static String sha256Hex(String text) {
+        return bytesToHex(sha256Bytes((text == null ? "" : text).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static byte[] sha256Bytes(byte[] bytes) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest((text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
-            return bytesToHex(digest);
+            return md.digest(bytes == null ? new byte[0] : bytes);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);
         }
@@ -568,6 +571,32 @@ final class FileStore {
             return c - 'A' + 10;
         }
         return -1;
+    }
+
+    private static int lowerHexDigit(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        return -1;
+    }
+
+    private static byte[] parseLowercaseSha256Hex(String hex) {
+        if (hex == null || hex.length() != 64) {
+            return null;
+        }
+        byte[] out = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int hi = lowerHexDigit(hex.charAt(i * 2));
+            int lo = lowerHexDigit(hex.charAt(i * 2 + 1));
+            if (hi < 0 || lo < 0) {
+                return null;
+            }
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
     }
 
     private static String decodeStrictUtf8(byte[] bytes, int offset, int length) {
@@ -605,9 +634,16 @@ final class FileStore {
         final long baseSize;
         final long savedAt;
         final String text;
+        final boolean integrityVerified;
 
         Draft(String uri, String displayName, String baseSha256,
                 long baseModified, long baseSize, long savedAt, String text) {
+            this(uri, displayName, baseSha256, baseModified, baseSize, savedAt, text, false);
+        }
+
+        Draft(String uri, String displayName, String baseSha256,
+                long baseModified, long baseSize, long savedAt, String text,
+                boolean integrityVerified) {
             this.uri = uri;
             this.displayName = displayName == null ? "" : displayName;
             this.baseSha256 = baseSha256 == null ? "" : baseSha256;
@@ -615,6 +651,7 @@ final class FileStore {
             this.baseSize = baseSize;
             this.savedAt = savedAt;
             this.text = text == null ? "" : text;
+            this.integrityVerified = integrityVerified;
         }
     }
 
@@ -639,7 +676,8 @@ final class FileStore {
     }
 
     static final class DraftStore {
-        private static final String HEADER_MAGIC = "TXTMEDRAFT1";
+        private static final String HEADER_MAGIC_V1 = "TXTMEDRAFT1";
+        private static final String HEADER_MAGIC_V2 = "TXTMEDRAFT2";
         private static final String HEADER_END = "---";
         private static final String DRAFT_EXT = ".draft";
         private static final String TMP_EXT = ".tmp";
@@ -779,17 +817,20 @@ final class FileStore {
                 throw new IOException("Invalid draft URI");
             }
             String key = keyForUri(draft.uri);
+            byte[] bodyBytes = encodeUtf8(draft.text);
+            String bodySha256 = bytesToHex(sha256Bytes(bodyBytes));
             StringBuilder header = new StringBuilder();
-            header.append(HEADER_MAGIC).append('\n')
+            header.append(HEADER_MAGIC_V2).append('\n')
                     .append("uri=").append(stringToHex(draft.uri)).append('\n')
                     .append("name=").append(stringToHex(draft.displayName)).append('\n')
                     .append("baseSha256=").append(draft.baseSha256).append('\n')
                     .append("baseModified=").append(draft.baseModified).append('\n')
                     .append("baseSize=").append(draft.baseSize).append('\n')
                     .append("savedAt=").append(draft.savedAt).append('\n')
+                    .append("bodyBytes=").append(bodyBytes.length).append('\n')
+                    .append("bodySha256=").append(bodySha256).append('\n')
                     .append(HEADER_END).append('\n');
             byte[] headerBytes = header.toString().getBytes(StandardCharsets.UTF_8);
-            byte[] bodyBytes = encodeUtf8(draft.text);
 
             Object uriLock = state.lockForKey(key);
             synchronized (uriLock) {
@@ -965,12 +1006,15 @@ final class FileStore {
             boolean hitEof = false;
             int pos = 0;
             String magic = null;
+            boolean isV2 = false;
             String uri = null;
             String name = "";
             String baseSha256 = "";
             long baseModified = -1L;
             long baseSize = -1L;
             long savedAt = 0L;
+            long expectedBodyBytes = -1L;
+            byte[] expectedBodyDigest = null;
             boolean headerEnded = false;
             boolean seenUri = false;
             boolean seenName = false;
@@ -978,6 +1022,8 @@ final class FileStore {
             boolean seenBaseModified = false;
             boolean seenBaseSize = false;
             boolean seenSavedAt = false;
+            boolean seenBodyBytes = false;
+            boolean seenBodySha256 = false;
 
             try (FileInputStream in = new FileInputStream(file)) {
                 while (headerRead < MAX_HEADER_BYTES) {
@@ -1005,7 +1051,9 @@ final class FileStore {
                     }
                     pos = nl + 1;
                     if (magic == null) {
-                        if (!HEADER_MAGIC.equals(line)) {
+                        if (HEADER_MAGIC_V2.equals(line)) {
+                            isV2 = true;
+                        } else if (!HEADER_MAGIC_V1.equals(line)) {
                             return null;
                         }
                         magic = line;
@@ -1065,19 +1113,72 @@ final class FileStore {
                         }
                         savedAt = parseLongOrDefault(v, 0L);
                         seenSavedAt = true;
+                    } else if ("bodyBytes".equals(k)) {
+                        if (!isV2 || seenBodyBytes) {
+                            return null;
+                        }
+                        expectedBodyBytes = parseNonNegativeBoundedLong(v, MAX_DRAFT_BYTES);
+                        if (expectedBodyBytes < 0L) {
+                            return null;
+                        }
+                        seenBodyBytes = true;
+                    } else if ("bodySha256".equals(k)) {
+                        if (!isV2 || seenBodySha256) {
+                            return null;
+                        }
+                        expectedBodyDigest = parseLowercaseSha256Hex(v);
+                        if (expectedBodyDigest == null) {
+                            return null;
+                        }
+                        seenBodySha256 = true;
                     }
                 }
                 if (!headerEnded || uri == null || uri.isEmpty()) {
                     return null;
                 }
+                if (isV2 && (!seenBodyBytes || !seenBodySha256)) {
+                    return null;
+                }
+                int initialBody = headerRead - pos;
+                if (isV2) {
+                    if (expectedBodyBytes > MAX_DRAFT_BYTES - pos) {
+                        return null;
+                    }
+                    if (hitEof && initialBody != expectedBodyBytes) {
+                        return null;
+                    }
+                    if (!hitEof && initialBody > expectedBodyBytes) {
+                        return null;
+                    }
+                }
+                MessageDigest md = null;
+                if (isV2) {
+                    try {
+                        md = MessageDigest.getInstance("SHA-256");
+                    } catch (NoSuchAlgorithmException e) {
+                        throw new IllegalStateException("SHA-256 unavailable", e);
+                    }
+                }
                 String body;
                 if (hitEof) {
-                    body = decodeStrictUtf8(headerBuf, pos, headerRead - pos);
+                    if (md != null) {
+                        if (initialBody > 0) {
+                            md.update(headerBuf, pos, initialBody);
+                        }
+                        if (!MessageDigest.isEqual(md.digest(), expectedBodyDigest)) {
+                            return null;
+                        }
+                    }
+                    body = decodeStrictUtf8(headerBuf, pos, initialBody);
                 } else {
                     ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    int initialBody = headerRead - pos;
+                    long actualBodyBytes = 0L;
                     if (initialBody > 0) {
                         bos.write(headerBuf, pos, initialBody);
+                        if (md != null) {
+                            md.update(headerBuf, pos, initialBody);
+                        }
+                        actualBodyBytes += initialBody;
                     }
                     long totalRead = headerRead;
                     byte[] buf = new byte[8192];
@@ -1087,7 +1188,22 @@ final class FileStore {
                         if (totalRead > MAX_DRAFT_BYTES) {
                             return null;
                         }
+                        actualBodyBytes += n;
+                        if (isV2 && actualBodyBytes > expectedBodyBytes) {
+                            return null;
+                        }
                         bos.write(buf, 0, n);
+                        if (md != null) {
+                            md.update(buf, 0, n);
+                        }
+                    }
+                    if (isV2) {
+                        if (actualBodyBytes != expectedBodyBytes) {
+                            return null;
+                        }
+                        if (!MessageDigest.isEqual(md.digest(), expectedBodyDigest)) {
+                            return null;
+                        }
                     }
                     byte[] bodyBytes = bos.toByteArray();
                     body = decodeStrictUtf8(bodyBytes, 0, bodyBytes.length);
@@ -1095,10 +1211,32 @@ final class FileStore {
                 if (body == null) {
                     return null;
                 }
-                return new Draft(uri, name, baseSha256, baseModified, baseSize, savedAt, body);
+                return new Draft(uri, name, baseSha256, baseModified, baseSize, savedAt, body, isV2);
             } catch (IOException e) {
                 return null;
             }
+        }
+
+        private static long parseNonNegativeBoundedLong(String value, long max) {
+            if (value == null || value.isEmpty()) {
+                return -1L;
+            }
+            if (value.length() > 1 && value.charAt(0) == '0') {
+                return -1L;
+            }
+            long result = 0L;
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c < '0' || c > '9') {
+                    return -1L;
+                }
+                int digit = c - '0';
+                if (result > (max - digit) / 10L) {
+                    return -1L;
+                }
+                result = result * 10L + digit;
+            }
+            return result;
         }
 
         private static long parseLongOrDefault(String value, long fallback) {

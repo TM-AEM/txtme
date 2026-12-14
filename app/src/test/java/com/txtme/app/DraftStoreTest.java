@@ -3092,7 +3092,7 @@ public class DraftStoreTest {
         }
         assertNull(store.loadDraft(overUri));
 
-        // Truncated magic, wrong magic version (TXTMEDRAFT2), CRLF header, and missing uri= key.
+        // Truncated magic, incomplete TXTMEDRAFT2 (missing bodyBytes/bodySha256), CRLF header, and missing uri= key.
         try (FileOutputStream out = new FileOutputStream(store.draftFile(badMagicUri))) {
             out.write(("TXTMEDRAFT2\nuri=" + toHexUtf8(badMagicUri) + "\n---\nbody")
                     .getBytes(StandardCharsets.UTF_8));
@@ -3258,4 +3258,1652 @@ public class DraftStoreTest {
         assertEquals(editablePlusUri, valid.get(0).uri);
         assertEquals(fiveMbPlusText.length(), valid.get(0).text.length());
     }
+
+    private static byte[] buildRawV2Bytes(
+            String uri, String name, String baseSha256, long baseModified,
+            long baseSize, long savedAt, byte[] bodyBytes) {
+        return buildRawV2BytesWithOverrides(
+                uri, name, baseSha256, baseModified, baseSize, savedAt,
+                String.valueOf(bodyBytes.length), sha256HexBytes(bodyBytes), bodyBytes);
+    }
+
+    private static byte[] buildRawV2BytesWithOverrides(
+            String uri, String name, String baseSha256, long baseModified,
+            long baseSize, long savedAt, String bodyBytesField,
+            String bodyShaField, byte[] bodyBytes) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("TXTMEDRAFT2\n")
+                .append("uri=").append(toHexUtf8(uri)).append('\n')
+                .append("name=").append(toHexUtf8(name)).append('\n')
+                .append("baseSha256=").append(baseSha256).append('\n')
+                .append("baseModified=").append(baseModified).append('\n')
+                .append("baseSize=").append(baseSize).append('\n')
+                .append("savedAt=").append(savedAt).append('\n');
+        if (bodyBytesField != null) {
+            sb.append("bodyBytes=").append(bodyBytesField).append('\n');
+        }
+        if (bodyShaField != null) {
+            sb.append("bodySha256=").append(bodyShaField).append('\n');
+        }
+        sb.append("---\n");
+        byte[] head = sb.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] all = new byte[head.length + bodyBytes.length];
+        System.arraycopy(head, 0, all, 0, head.length);
+        System.arraycopy(bodyBytes, 0, all, head.length, bodyBytes.length);
+        return all;
+    }
+
+    private static byte[] buildRawV1Bytes(
+            String uri, String name, String baseSha256, long baseModified,
+            long baseSize, long savedAt, String text) {
+        String raw = "TXTMEDRAFT1\n"
+                + "uri=" + toHexUtf8(uri) + "\n"
+                + "name=" + toHexUtf8(name) + "\n"
+                + "baseSha256=" + baseSha256 + "\n"
+                + "baseModified=" + baseModified + "\n"
+                + "baseSize=" + baseSize + "\n"
+                + "savedAt=" + savedAt + "\n"
+                + "---\n"
+                + text;
+        return raw.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static String sha256HexBytes(byte[] bytes) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(bytes);
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : d) {
+                sb.append(String.format("%02x", b & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test
+    public void v2SaveWritesTXTMEDRAFT2MagicExactBodyBytesAndLowercaseSha256() throws Exception {
+        File dir = temp.newFolder("v2_format_wire");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_wire.txt";
+        String body = "Hello مرحبا 🚀\nLine 2";
+        byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
+
+        store.saveDraft(new FileStore.Draft(
+                uri, "v2_wire.txt", FileStore.sha256Hex("base"), 10L, 4L, 500L, body));
+
+        File f = store.draftFile(uri);
+        byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+        String wire = new String(raw, StandardCharsets.UTF_8);
+        assertTrue(wire.startsWith("TXTMEDRAFT2\n"));
+        assertTrue(wire.contains("\nbodyBytes=" + bodyBytes.length + "\n"));
+        assertTrue(wire.contains("\nbodySha256=" + FileStore.sha256Hex(body) + "\n"));
+        assertTrue(wire.endsWith("\n---\n" + body));
+
+        FileStore.Draft loaded = store.loadDraft(uri);
+        assertNotNull(loaded);
+        assertTrue(loaded.integrityVerified);
+        assertEquals(body, loaded.text);
+    }
+
+    @Test
+    public void v2RoundTripEmptyAsciiArabicEmojiBomAndEmbeddedDelimiter() throws Exception {
+        File dir = temp.newFolder("v2_utf8_cases");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String[] texts = {
+                "",
+                "plain ascii 123",
+                "\uFEFFمرحبا بالعالم\nسطر ثاني \uD83D\uDE80 \uFFFD",
+                "before\n---\nafter\n---\nbodyBytes=999\nbodySha256=deadbeef"
+        };
+        for (int i = 0; i < texts.length; i++) {
+            String uri = "content://example/doc/v2_case_" + i + ".txt";
+            store.saveDraft(new FileStore.Draft(
+                    uri, "case_" + i + ".txt", FileStore.sha256Hex("orig"), 1L, 4L, 100L + i, texts[i]));
+            FileStore.Draft loaded = store.loadDraft(uri);
+            assertNotNull(loaded);
+            assertTrue(loaded.integrityVerified);
+            assertEquals(texts[i], loaded.text);
+        }
+    }
+
+    @Test
+    public void v2RoundTripExactHeaderWindowBoundaryPaginatedAndFiveMbPlusDrafts() throws Exception {
+        File dir = temp.newFolder("v2_boundaries_large");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        // 1. Exact 16,384-byte total TXTMEDRAFT2 file (headerRead == MAX_HEADER_BYTES and stream hits EOF at 0 extra bytes).
+        String exactTotalUri = "content://example/doc/v2_exact_16k_total.txt";
+        String dummyBody = "z";
+        byte[] sampleHead = buildRawV2Bytes(
+                exactTotalUri, "exact.txt", FileStore.sha256Hex("b"), 1L, 1L, 10L,
+                dummyBody.getBytes(StandardCharsets.UTF_8));
+        int headerOnlyLen = sampleHead.length - dummyBody.length();
+        // Rebuild header with final bodyLen == MAX_HEADER_BYTES - headerLen (adjusting digit count if needed).
+        int exactBodyLen = FileStore.DraftStore.MAX_HEADER_BYTES - headerOnlyLen;
+        String exactBody = "x".repeat(exactBodyLen);
+        byte[] exactRaw = buildRawV2Bytes(
+                exactTotalUri, "exact.txt", FileStore.sha256Hex("b"), 1L, 1L, 10L,
+                exactBody.getBytes(StandardCharsets.UTF_8));
+        while (exactRaw.length != FileStore.DraftStore.MAX_HEADER_BYTES) {
+            int delta = FileStore.DraftStore.MAX_HEADER_BYTES - exactRaw.length;
+            exactBody = "x".repeat(exactBody.length() + delta);
+            exactRaw = buildRawV2Bytes(
+                    exactTotalUri, "exact.txt", FileStore.sha256Hex("b"), 1L, 1L, 10L,
+                    exactBody.getBytes(StandardCharsets.UTF_8));
+        }
+        assertEquals(FileStore.DraftStore.MAX_HEADER_BYTES, exactRaw.length);
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(exactTotalUri))) {
+            out.write(exactRaw);
+        }
+        FileStore.Draft loadedExact = store.loadDraft(exactTotalUri);
+        assertNotNull(loadedExact);
+        assertTrue(loadedExact.integrityVerified);
+        assertEquals(exactBody, loadedExact.text);
+
+        // 2. Paginated >256 KB draft + >5 MiB editable draft round-trip as verified TXTMEDRAFT2.
+        String pagedUri = "content://example/doc/v2_paged.txt";
+        String pagedBody = ("line_with_arabic_عربي_" + "k".repeat(EditorActivity.LARGE_PAGE_CHARS))
+                .repeat(2);
+        store.saveDraft(new FileStore.Draft(
+                pagedUri, "paged.txt", FileStore.sha256Hex("base"), 2L, 4L, 20L, pagedBody));
+        FileStore.Draft loadedPaged = store.loadDraft(pagedUri);
+        assertNotNull(loadedPaged);
+        assertTrue(loadedPaged.integrityVerified);
+        assertEquals(pagedBody, loadedPaged.text);
+
+        String fiveMbUri = "content://example/doc/v2_5mb_plus.txt";
+        String fiveMbBody = "m".repeat((int) FileStore.MAX_EDITABLE_BYTES + 256);
+        store.saveDraft(new FileStore.Draft(
+                fiveMbUri, "five_mb.txt", FileStore.sha256Hex("orig"), 3L,
+                FileStore.MAX_EDITABLE_BYTES, 30L, fiveMbBody));
+        FileStore.Draft loadedFiveMb = store.loadDraft(fiveMbUri);
+        assertNotNull(loadedFiveMb);
+        assertTrue(loadedFiveMb.integrityVerified);
+        assertEquals(fiveMbBody.length(), loadedFiveMb.text.length());
+    }
+
+    @Test
+    public void v2HeaderKeyOrderToleranceAndUnknownOptionalHeaderKeys() throws Exception {
+        File dir = temp.newFolder("v2_reordered_unknown");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_reordered.txt";
+        String body = "reordered body محتوى";
+        byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
+        String raw = "TXTMEDRAFT2\n"
+                + "futureMeta=ignored_value\n"
+                + "bodySha256=" + sha256HexBytes(bodyBytes) + "\n"
+                + "bodyBytes=" + bodyBytes.length + "\n"
+                + "savedAt=777\n"
+                + "uri=" + toHexUtf8(uri) + "\n"
+                + "name=" + toHexUtf8("reordered.txt") + "\n"
+                + "baseSha256=" + FileStore.sha256Hex("base") + "\n"
+                + "baseModified=55\n"
+                + "baseSize=4\n"
+                + "---\n"
+                + body;
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+            out.write(raw.getBytes(StandardCharsets.UTF_8));
+        }
+        FileStore.Draft loaded = store.loadDraft(uri);
+        assertNotNull(loaded);
+        assertTrue(loaded.integrityVerified);
+        assertEquals("reordered.txt", loaded.displayName);
+        assertEquals(777L, loaded.savedAt);
+        assertEquals(body, loaded.text);
+    }
+
+    @Test
+    public void v2ZeroByteBodyExplicitRoundTripAndRecovery() throws Exception {
+        File dir = temp.newFolder("v2_empty_body");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_empty.txt";
+        store.saveDraft(new FileStore.Draft(
+                uri, "empty.txt", FileStore.sha256Hex("nonempty"), 10L, 8L, 100L, ""));
+
+        byte[] wire = java.nio.file.Files.readAllBytes(store.draftFile(uri).toPath());
+        String s = new String(wire, StandardCharsets.UTF_8);
+        assertTrue(s.contains("\nbodyBytes=0\n"));
+        assertTrue(s.contains("\nbodySha256=" + FileStore.sha256Hex("") + "\n"));
+
+        FileStore.Draft loaded = store.loadDraft(uri);
+        assertNotNull(loaded);
+        assertTrue(loaded.integrityVerified);
+        assertEquals("", loaded.text);
+        assertEquals(
+                FileStore.RecoveryAction.RESTORE_CLEAN,
+                FileStore.DraftStore.evaluateRecovery(loaded, "nonempty", 10L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.ALREADY_SYNCED,
+                FileStore.DraftStore.evaluateRecovery(loaded, "", 20L, true).action);
+    }
+
+    @Test
+    public void v2DraftNearSixteenMiBLimitStreamsAndVerifiesBoundedly() throws Exception {
+        File dir = temp.newFolder("v2_near_16mb");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_near_16mb.txt";
+        int bodyLen = 15 * 1024 * 1024 + 512 * 1024;
+        byte[] fill = new byte[bodyLen];
+        java.util.Arrays.fill(fill, (byte) 'q');
+        String hugeBody = new String(fill, StandardCharsets.UTF_8);
+
+        store.saveDraft(new FileStore.Draft(
+                uri, "near16.txt", FileStore.sha256Hex("base"), 1L, 4L, 900L, hugeBody));
+        FileStore.Draft loaded = store.loadDraft(uri);
+        assertNotNull(loaded);
+        assertTrue(loaded.integrityVerified);
+        assertEquals(bodyLen, loaded.text.length());
+    }
+
+    @Test
+    public void v2SingleByteAsciiValidUtf8MutationIsRejectedNeverRestoredClean() throws Exception {
+        File dir = temp.newFolder("v2_single_byte_flip");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_flip.txt";
+        String baseText = "original saf text";
+        store.saveDraft(new FileStore.Draft(
+                uri, "flip.txt", FileStore.sha256Hex(baseText), 10L, baseText.length(), 100L,
+                "user edited text A"));
+
+        File draftFile = store.draftFile(uri);
+        byte[] raw = java.nio.file.Files.readAllBytes(draftFile.toPath());
+        assertEquals((byte) 'A', raw[raw.length - 1]);
+        raw[raw.length - 1] = (byte) 'B'; // Valid UTF-8 single-byte mutation, same byte length.
+        try (FileOutputStream out = new FileOutputStream(draftFile)) {
+            out.write(raw);
+        }
+
+        FileStore.Draft loaded = store.loadDraft(uri);
+        assertNull(loaded);
+        assertEquals(
+                FileStore.RecoveryAction.NONE,
+                FileStore.DraftStore.evaluateRecovery(loaded, baseText, 10L, true).action);
+        assertTrue(store.listDrafts().isEmpty());
+        assertTrue(draftFile.isFile()); // Corrupted .draft preserved untouched on disk.
+    }
+
+    @Test
+    public void v2MultiByteArabicCodepointSubstitutionSameLengthIsRejected() throws Exception {
+        File dir = temp.newFolder("v2_arabic_swap");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_arabic_swap.txt";
+        String text = "مرحبا بكم في النص";
+        store.saveDraft(new FileStore.Draft(
+                uri, "ar.txt", FileStore.sha256Hex("orig"), 1L, 4L, 100L, text));
+
+        File f = store.draftFile(uri);
+        String wire = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+        String mutated = wire.replace("مرحبا", "مرخبا"); // Same UTF-8 byte count (2-byte Arabic swap).
+        assertEquals(wire.getBytes(StandardCharsets.UTF_8).length,
+                mutated.getBytes(StandardCharsets.UTF_8).length);
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(mutated.getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(uri));
+        assertTrue(f.isFile());
+    }
+
+    @Test
+    public void v2ValidUtf8TruncationAtCharAndNewlineBoundaryIsRejected() throws Exception {
+        File dir = temp.newFolder("v2_valid_trunc");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_trunc.txt";
+        store.saveDraft(new FileStore.Draft(
+                uri, "trunc.txt", FileStore.sha256Hex("base"), 1L, 4L, 100L, "line1\nline2\nline3"));
+
+        File f = store.draftFile(uri);
+        byte[] raw = java.nio.file.Files.readAllBytes(f.toPath());
+        byte[] truncated = java.util.Arrays.copyOf(raw, raw.length - "\nline3".length());
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(truncated);
+        }
+        assertNull(store.loadDraft(uri));
+        assertTrue(f.isFile());
+    }
+
+    @Test
+    public void v2ValidUtf8TrailingAppendAndNulByteAppendAreRejected() throws Exception {
+        File dir = temp.newFolder("v2_append");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        String uriTextAppend = "content://example/doc/v2_append_text.txt";
+        store.saveDraft(new FileStore.Draft(
+                uriTextAppend, "a.txt", FileStore.sha256Hex("b"), 1L, 1L, 10L, "hello"));
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uriTextAppend), true)) {
+            out.write(" appended".getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(uriTextAppend));
+
+        String uriNulAppend = "content://example/doc/v2_append_nul.txt";
+        store.saveDraft(new FileStore.Draft(
+                uriNulAppend, "n.txt", FileStore.sha256Hex("b"), 1L, 1L, 10L, "hello"));
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uriNulAppend), true)) {
+            out.write(0x00);
+        }
+        assertNull(store.loadDraft(uriNulAppend));
+        assertFalse(store.deleteDraftIfTextMatches(uriNulAppend, "hello\u0000"));
+        assertTrue(store.draftFile(uriNulAppend).isFile());
+    }
+
+    @Test
+    public void v2EmptyBodySubstitutionAndEmptyHashTamperAreRejected() throws Exception {
+        File dir = temp.newFolder("v2_empty_sub");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        String uriTruncToEmpty = "content://example/doc/v2_trunc_empty.txt";
+        byte[] truncEmpty = buildRawV2BytesWithOverrides(
+                uriTruncToEmpty, "t.txt", FileStore.sha256Hex("orig"), 1L, 4L, 10L,
+                "5", FileStore.sha256Hex("hello"), new byte[0]);
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uriTruncToEmpty))) {
+            out.write(truncEmpty);
+        }
+        assertNull(store.loadDraft(uriTruncToEmpty));
+        assertFalse(store.deleteDraftIfTextMatches(uriTruncToEmpty, ""));
+        assertTrue(store.draftFile(uriTruncToEmpty).isFile());
+
+        String uriEmptyHash = "content://example/doc/v2_empty_hash.txt";
+        byte[] emptyHash = buildRawV2BytesWithOverrides(
+                uriEmptyHash, "e.txt", FileStore.sha256Hex("orig"), 1L, 4L, 10L,
+                "5", FileStore.sha256Hex(""), "hello".getBytes(StandardCharsets.UTF_8));
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uriEmptyHash))) {
+            out.write(emptyHash);
+        }
+        assertNull(store.loadDraft(uriEmptyHash));
+    }
+
+    @Test
+    public void v2BodyLengthMismatchLargerOrSmallerThanActualBytesIsRejected() throws Exception {
+        File dir = temp.newFolder("v2_len_mismatch");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        byte[] actual = "hello".getBytes(StandardCharsets.UTF_8);
+        String actualSha = sha256HexBytes(actual);
+
+        String smallerUri = "content://example/doc/v2_len_small.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(smallerUri))) {
+            out.write(buildRawV2BytesWithOverrides(
+                    smallerUri, "s.txt", "b", 1L, 1L, 10L, "4", actualSha, actual));
+        }
+        assertNull(store.loadDraft(smallerUri));
+
+        String largerUri = "content://example/doc/v2_len_large.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(largerUri))) {
+            out.write(buildRawV2BytesWithOverrides(
+                    largerUri, "l.txt", "b", 1L, 1L, 10L, "6", actualSha, actual));
+        }
+        assertNull(store.loadDraft(largerUri));
+
+        // Streaming path (>16 KB) with bodyBytes smaller/larger than actual stream length.
+        byte[] bigActual = "x".repeat(20 * 1024).getBytes(StandardCharsets.UTF_8);
+        String bigSha = sha256HexBytes(bigActual);
+        String bigMismatchUri = "content://example/doc/v2_big_len_mismatch.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(bigMismatchUri))) {
+            out.write(buildRawV2BytesWithOverrides(
+                    bigMismatchUri, "big.txt", "b", 1L, 1L, 10L,
+                    String.valueOf(bigActual.length - 1), bigSha, bigActual));
+        }
+        assertNull(store.loadDraft(bigMismatchUri));
+    }
+
+    @Test
+    public void v2MissingMalformedUppercaseOrDuplicateBodySha256IsRejected() throws Exception {
+        File dir = temp.newFolder("v2_bad_sha");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        byte[] body = "hello".getBytes(StandardCharsets.UTF_8);
+        String goodSha = sha256HexBytes(body);
+        String[] badShas = {
+                null,
+                "",
+                goodSha.substring(0, 63),
+                goodSha + "0",
+                goodSha.substring(0, 63) + "g",
+                goodSha.toUpperCase(java.util.Locale.ROOT)
+        };
+        for (int i = 0; i < badShas.length; i++) {
+            String uri = "content://example/doc/v2_bad_sha_" + i + ".txt";
+            try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+                out.write(buildRawV2BytesWithOverrides(
+                        uri, "sha.txt", "b", 1L, 1L, 10L, "5", badShas[i], body));
+            }
+            assertNull("Expected rejection for badSha index " + i, store.loadDraft(uri));
+        }
+
+        // Duplicate bodySha256 key must be rejected even if both match.
+        String dupUri = "content://example/doc/v2_dup_body_sha.txt";
+        String dupRaw = "TXTMEDRAFT2\nuri=" + toHexUtf8(dupUri)
+                + "\nbodyBytes=5\nbodySha256=" + goodSha
+                + "\nbodySha256=" + goodSha + "\n---\nhello";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(dupUri))) {
+            out.write(dupRaw.getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(dupUri));
+    }
+
+    @Test
+    public void v2MissingNegativeNonNumericLeadingZeroOverflowOrDuplicateBodyBytesIsRejected()
+            throws Exception {
+        File dir = temp.newFolder("v2_bad_body_bytes");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        byte[] body = "hello".getBytes(StandardCharsets.UTF_8);
+        String goodSha = sha256HexBytes(body);
+        String[] badLengths = {
+                null,
+                "",
+                "-1",
+                "+5",
+                "05",
+                "00",
+                "five",
+                "999999999999999999999999",
+                String.valueOf(FileStore.DraftStore.MAX_DRAFT_BYTES + 1L)
+        };
+        for (int i = 0; i < badLengths.length; i++) {
+            String uri = "content://example/doc/v2_bad_len_" + i + ".txt";
+            try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+                out.write(buildRawV2BytesWithOverrides(
+                        uri, "len.txt", "b", 1L, 1L, 10L, badLengths[i], goodSha, body));
+            }
+            assertNull("Expected rejection for badLength index " + i, store.loadDraft(uri));
+        }
+
+        // Duplicate bodyBytes key must be rejected even if identical.
+        String dupUri = "content://example/doc/v2_dup_body_bytes.txt";
+        String dupRaw = "TXTMEDRAFT2\nuri=" + toHexUtf8(dupUri)
+                + "\nbodyBytes=5\nbodyBytes=5\nbodySha256=" + goodSha + "\n---\nhello";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(dupUri))) {
+            out.write(dupRaw.getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(dupUri));
+    }
+
+    @Test
+    public void v2HeaderBodyDelimiterManipulationAndStrippedIntegrityDowngradeRejected()
+            throws Exception {
+        File dir = temp.newFolder("v2_boundary_downgrade");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        // 1. Corrupted "---x" header terminator followed by "---\n" inside the body itself.
+        String shiftedUri = "content://example/doc/v2_shifted_delim.txt";
+        String bodyWithDelim = "first line\n---\nsecond line";
+        byte[] wire = buildRawV2Bytes(
+                shiftedUri, "shift.txt", "b", 1L, 1L, 10L,
+                bodyWithDelim.getBytes(StandardCharsets.UTF_8));
+        String shifted = new String(wire, StandardCharsets.UTF_8).replace("\n---\nfirst", "\n---x\nfirst");
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(shiftedUri))) {
+            out.write(shifted.getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(shiftedUri));
+
+        // 2. Corrupt integrity key name ("bodySha255=") in TXTMEDRAFT2 cannot waive verification.
+        String renamedKeyUri = "content://example/doc/v2_renamed_key.txt";
+        String renamedWire = new String(buildRawV2Bytes(
+                renamedKeyUri, "r.txt", "b", 1L, 1L, 10L,
+                "payload".getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8)
+                .replace("bodySha256=", "bodySha255=");
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(renamedKeyUri))) {
+            out.write(renamedWire.getBytes(StandardCharsets.UTF_8));
+        }
+        assertNull(store.loadDraft(renamedKeyUri));
+    }
+
+    @Test
+    public void v2MalformedRawUtf8BytesEvenWithMatchingSha256AreRejected() throws Exception {
+        File dir = temp.newFolder("v2_bad_utf8_matched_sha");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/v2_bad_utf8.txt";
+        byte[] invalidUtf8 = new byte[]{'a', 'b', (byte) 0xFF, (byte) 0xFE, (byte) 0x80};
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+            out.write(buildRawV2Bytes(uri, "badutf8.txt", FileStore.sha256Hex("base"),
+                    1L, 4L, 10L, invalidUtf8));
+        }
+        assertNull(store.loadDraft(uri));
+    }
+
+    @Test
+    public void v2FilenameHashMismatchAndOversizedFileWithValidHeaderAreRejected() throws Exception {
+        File dir = temp.newFolder("v2_hash_and_oversized");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String realUri = "content://example/doc/v2_real.txt";
+        String forgedUri = "content://example/doc/v2_forged.txt";
+
+        store.saveDraft(new FileStore.Draft(
+                realUri, "real.txt", FileStore.sha256Hex("b"), 1L, 1L, 10L, "real text"));
+        byte[] realBytes = java.nio.file.Files.readAllBytes(store.draftFile(realUri).toPath());
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(forgedUri))) {
+            out.write(realBytes);
+        }
+        assertNull(store.loadDraft(forgedUri));
+
+        String hugeV2Uri = "content://example/doc/v2_huge_file.txt";
+        File hugeFile = store.draftFile(hugeV2Uri);
+        try (RandomAccessFile raf = new RandomAccessFile(hugeFile, "rw")) {
+            raf.write(buildRawV2BytesWithOverrides(
+                    hugeV2Uri, "huge.txt", "b", 1L, 1L, 10L,
+                    String.valueOf(FileStore.DraftStore.MAX_DRAFT_BYTES),
+                    FileStore.sha256Hex("a"), new byte[]{'a'}));
+            raf.setLength(FileStore.DraftStore.MAX_DRAFT_BYTES + 1L);
+        }
+        assertNull(store.loadDraft(hugeV2Uri));
+
+        List<FileStore.Draft> drafts = store.listDrafts();
+        assertEquals(1, drafts.size());
+        assertEquals(realUri, drafts.get(0).uri);
+    }
+
+    @Test
+    public void legacyV1DraftLoadsWithIntegrityVerifiedFalseAndEvaluatesAllRecoveryStates()
+            throws Exception {
+        File dir = temp.newFolder("legacy_v1_states");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/legacy_states.txt";
+        String base = "initial text";
+        String draftText = "legacy edit عربي 🚀";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+            out.write(buildRawV1Bytes(
+                    uri, "legacy_states.txt", FileStore.sha256Hex(base), 100L, base.length(),
+                    200L, draftText));
+        }
+        FileStore.Draft loaded = store.loadDraft(uri);
+        assertNotNull(loaded);
+        assertFalse(loaded.integrityVerified);
+        assertEquals(draftText, loaded.text);
+
+        assertEquals(
+                FileStore.RecoveryAction.RESTORE_CLEAN,
+                FileStore.DraftStore.evaluateRecovery(loaded, base, 100L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.CONFLICT_EXTERNAL_MODIFIED,
+                FileStore.DraftStore.evaluateRecovery(loaded, "external", 300L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.ALREADY_SYNCED,
+                FileStore.DraftStore.evaluateRecovery(loaded, draftText, 400L, true).action);
+        assertEquals(
+                FileStore.RecoveryAction.SOURCE_UNAVAILABLE,
+                FileStore.DraftStore.evaluateRecovery(loaded, null, -1L, false).action);
+    }
+
+    @Test
+    public void discoveryAndLoadNeverRewriteLegacyV1DraftOnDisk() throws Exception {
+        File dir = temp.newFolder("legacy_v1_readonly_discovery");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/legacy_untouched.txt";
+        byte[] originalWire = buildRawV1Bytes(
+                uri, "untouched.txt", FileStore.sha256Hex("base"), 10L, 4L, 500L, "legacy body");
+        File draftFile = store.draftFile(uri);
+        try (FileOutputStream out = new FileOutputStream(draftFile)) {
+            out.write(originalWire);
+        }
+        long fixedMtime = 1700000000000L;
+        assertTrue(draftFile.setLastModified(fixedMtime));
+
+        List<FileStore.Draft> listed = store.listDrafts();
+        assertEquals(1, listed.size());
+        assertFalse(listed.get(0).integrityVerified);
+        FileStore.Draft loaded = store.loadDraft(uri);
+        assertNotNull(loaded);
+        assertFalse(loaded.integrityVerified);
+
+        byte[] afterWire = java.nio.file.Files.readAllBytes(draftFile.toPath());
+        assertTrue(java.util.Arrays.equals(originalWire, afterWire));
+        assertEquals(fixedMtime, draftFile.lastModified());
+    }
+
+    @Test
+    public void copyOnEditMigrationUpgradesV1ToV2OnlyOnSaveAndPreservesMetadata() throws Exception {
+        File dir = temp.newFolder("legacy_v1_migrate");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/migrate_me.txt";
+        String baseSha = FileStore.sha256Hex("original");
+        File draftFile = store.draftFile(uri);
+        try (FileOutputStream out = new FileOutputStream(draftFile)) {
+            out.write(buildRawV1Bytes(uri, "migrate_me.txt", baseSha, 111L, 8L, 222L, "v1 edit"));
+        }
+
+        FileStore.Draft beforeSave = store.loadDraft(uri);
+        assertNotNull(beforeSave);
+        assertFalse(beforeSave.integrityVerified);
+
+        // Saving edited content upgrades the file to TXTMEDRAFT2 while preserving base metadata.
+        String newBody = "v2 migrated edit عربي";
+        store.saveDraft(new FileStore.Draft(
+                beforeSave.uri, beforeSave.displayName, beforeSave.baseSha256,
+                beforeSave.baseModified, beforeSave.baseSize, 333L, newBody));
+
+        String wire = new String(
+                java.nio.file.Files.readAllBytes(draftFile.toPath()), StandardCharsets.UTF_8);
+        assertTrue(wire.startsWith("TXTMEDRAFT2\n"));
+        assertTrue(wire.contains("\nbodyBytes=" + newBody.getBytes(StandardCharsets.UTF_8).length + "\n"));
+        assertTrue(wire.contains("\nbodySha256=" + FileStore.sha256Hex(newBody) + "\n"));
+
+        FileStore.Draft afterSave = store.loadDraft(uri);
+        assertNotNull(afterSave);
+        assertTrue(afterSave.integrityVerified);
+        assertEquals(uri, afterSave.uri);
+        assertEquals("migrate_me.txt", afterSave.displayName);
+        assertEquals(baseSha, afterSave.baseSha256);
+        assertEquals(111L, afterSave.baseModified);
+        assertEquals(8L, afterSave.baseSize);
+        assertEquals(333L, afterSave.savedAt);
+        assertEquals(newBody, afterSave.text);
+    }
+
+    @Test
+    public void mixedLegacyV1ValidV2CorruptV2AndUnknownV3CoexistSafelyInListDrafts()
+            throws Exception {
+        File dir = temp.newFolder("mixed_versions");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        String v1Uri = "content://example/doc/mix_v1.txt";
+        String v2Uri = "content://example/doc/mix_v2.txt";
+        String badV2Uri = "content://example/doc/mix_bad_v2.txt";
+        String v3Uri = "content://example/doc/mix_v3.txt";
+
+        byte[] v1Raw = buildRawV1Bytes(v1Uri, "v1.txt", "s1", 1L, 1L, 100L, "legacy draft");
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(v1Uri))) {
+            out.write(v1Raw);
+        }
+        store.saveDraft(new FileStore.Draft(v2Uri, "v2.txt", "s2", 2L, 1L, 200L, "v2 draft"));
+
+        store.saveDraft(new FileStore.Draft(badV2Uri, "bad.txt", "s3", 3L, 1L, 300L, "good text"));
+        File badV2File = store.draftFile(badV2Uri);
+        byte[] badV2Raw = java.nio.file.Files.readAllBytes(badV2File.toPath());
+        badV2Raw[badV2Raw.length - 1] = (byte) 'X';
+        try (FileOutputStream out = new FileOutputStream(badV2File)) {
+            out.write(badV2Raw);
+        }
+
+        File v3File = store.draftFile(v3Uri);
+        byte[] v3Raw = ("TXTMEDRAFT3\nuri=" + toHexUtf8(v3Uri) + "\nsavedAt=400\n---\nfuture body")
+                .getBytes(StandardCharsets.UTF_8);
+        try (FileOutputStream out = new FileOutputStream(v3File)) {
+            out.write(v3Raw);
+        }
+
+        List<FileStore.Draft> discovered = store.listDrafts();
+        assertEquals(2, discovered.size());
+        assertEquals(v2Uri, discovered.get(0).uri);
+        assertTrue(discovered.get(0).integrityVerified);
+        assertEquals(v1Uri, discovered.get(1).uri);
+        assertFalse(discovered.get(1).integrityVerified);
+
+        // Corrupt v2 and unknown v3 remain untouched on disk and return null on loadDraft.
+        assertNull(store.loadDraft(badV2Uri));
+        assertNull(store.loadDraft(v3Uri));
+        assertTrue(java.util.Arrays.equals(
+                badV2Raw, java.nio.file.Files.readAllBytes(badV2File.toPath())));
+        assertTrue(java.util.Arrays.equals(
+                v3Raw, java.nio.file.Files.readAllBytes(v3File.toPath())));
+    }
+
+    @Test
+    public void v1CleanupMatchingSavedTextDeletesLegacyDraftWhileCorruptV2RemainsUntouched()
+            throws Exception {
+        File dir = temp.newFolder("cleanup_v1_and_corrupt_v2");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String v1Uri = "content://example/doc/clean_v1.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(v1Uri))) {
+            out.write(buildRawV1Bytes(v1Uri, "v1.txt", "s", 1L, 1L, 100L, "v1 text"));
+        }
+        assertFalse(store.deleteDraftIfTextMatches(v1Uri, "different text"));
+        assertNotNull(store.loadDraft(v1Uri));
+        assertTrue(store.deleteDraftIfTextMatches(v1Uri, "v1 text"));
+        assertNull(store.loadDraft(v1Uri));
+        assertFalse(store.draftFile(v1Uri).exists());
+
+        String corruptUri = "content://example/doc/corrupt_no_delete.txt";
+        store.saveDraft(new FileStore.Draft(corruptUri, "c.txt", "s", 1L, 1L, 100L, "abc"));
+        File corruptFile = store.draftFile(corruptUri);
+        byte[] raw = java.nio.file.Files.readAllBytes(corruptFile.toPath());
+        raw[raw.length - 1] = (byte) 'z';
+        try (FileOutputStream out = new FileOutputStream(corruptFile)) {
+            out.write(raw);
+        }
+        assertFalse(store.deleteDraftIfTextMatches(corruptUri, "abz"));
+        assertFalse(store.deleteDraftIfTextMatches(corruptUri, "abc"));
+        assertTrue(corruptFile.isFile());
+    }
+
+    @Test
+    public void repeatedSavesAndMigrationFollowedByReeditKeepV2Valid() throws Exception {
+        File dir = temp.newFolder("repeated_v1_to_v2");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/reedit.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+            out.write(buildRawV1Bytes(uri, "reedit.txt", "base", 10L, 4L, 10L, "legacy initial"));
+        }
+
+        String[] sequence = {"migrated first", "longer Arabic النص العربي 🎉", "", "final short"};
+        for (int i = 0; i < sequence.length; i++) {
+            store.saveDraft(new FileStore.Draft(
+                    uri, "reedit.txt", "base", 10L, 4L, 20L + i, sequence[i]));
+            FileStore.Draft d = store.loadDraft(uri);
+            assertNotNull(d);
+            assertTrue(d.integrityVerified);
+            assertEquals(sequence[i], d.text);
+        }
+    }
+
+    @Test
+    public void legacyV1DraftRemainsUntouchedAcrossCanceledRecoveryCheck() throws Exception {
+        File dir = temp.newFolder("canceled_recovery_v1");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/cancel_v1.txt";
+        String base = "base content";
+        byte[] wire = buildRawV1Bytes(
+                uri, "cancel_v1.txt", FileStore.sha256Hex(base), 50L, base.length(), 100L,
+                "drafted text");
+        File file = store.draftFile(uri);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(wire);
+        }
+
+        FileStore.Draft loaded = store.loadDraft(uri);
+        FileStore.RecoveryEvaluation eval = FileStore.DraftStore.evaluateRecovery(
+                loaded, base, 50L, true);
+        assertEquals(FileStore.RecoveryAction.RESTORE_CLEAN, eval.action);
+        // Simulate user opening editor and pressing Back / dismissing recovery prompt without saving.
+        assertTrue(java.util.Arrays.equals(
+                wire, java.nio.file.Files.readAllBytes(file.toPath())));
+        assertFalse(store.loadDraft(uri).integrityVerified);
+    }
+
+    @Test
+    public void faultInjectionMigrationOpenHeaderBodyAndFlushFailurePreserveLegacyV1()
+            throws Exception {
+        File dir = temp.newFolder("fault_mig_write_stages");
+        String uri = "content://example/doc/fault_mig.txt";
+        byte[] v1Wire = buildRawV1Bytes(
+                uri, "fault_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 100L,
+                "precious v1 text");
+        File draftFile = new FileStore.DraftStore(dir).draftFile(uri);
+        try (FileOutputStream out = new FileOutputStream(draftFile)) {
+            out.write(v1Wire);
+        }
+
+        AtomicInteger stage = new AtomicInteger(0); // 0=openTemp, 1=header, 2=body, 3=flush
+        FileStore.DraftStore faulty = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                if (stage.get() == 0) {
+                    throw new IOException("openTemp failure");
+                }
+                final FileOutputStream fos = new FileOutputStream(tmp);
+                final AtomicInteger writes = new AtomicInteger();
+                return new OutputStream() {
+                    @Override
+                    public void write(int b) throws IOException {
+                        fos.write(b);
+                    }
+
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        int call = writes.incrementAndGet();
+                        if (stage.get() == 1 && call == 1) {
+                            throw new IOException("header write failure");
+                        }
+                        if (stage.get() == 2 && call == 2) {
+                            fos.write(b, off, Math.min(2, len));
+                            throw new IOException("body write failure");
+                        }
+                        fos.write(b, off, len);
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        if (stage.get() == 3) {
+                            throw new IOException("flush failure");
+                        }
+                        fos.flush();
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        fos.close();
+                    }
+                };
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        });
+
+        for (int s = 0; s <= 3; s++) {
+            stage.set(s);
+            try {
+                faulty.saveDraft(new FileStore.Draft(
+                        uri, "fault_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 200L + s,
+                        "failed v2 write"));
+                fail("Expected IOException at stage " + s);
+            } catch (IOException expected) {
+                // Expected fault injection.
+            }
+            assertFalse(new File(dir, faulty.keyForUri(uri) + ".tmp").exists());
+            assertTrue(java.util.Arrays.equals(
+                    v1Wire, java.nio.file.Files.readAllBytes(draftFile.toPath())));
+            FileStore.Draft intact = faulty.loadDraft(uri);
+            assertNotNull(intact);
+            assertEquals("precious v1 text", intact.text);
+        }
+    }
+
+    @Test
+    public void faultInjectionMigrationSyncFailureAndRenameFailurePreserveLegacyV1()
+            throws Exception {
+        File dir = temp.newFolder("fault_mig_sync_rename");
+        String uri = "content://example/doc/fault_sync_rename.txt";
+        byte[] v1Wire = buildRawV1Bytes(
+                uri, "sr.txt", FileStore.sha256Hex("base"), 10L, 4L, 100L, "v1 intact");
+        File draftFile = new FileStore.DraftStore(dir).draftFile(uri);
+        try (FileOutputStream out = new FileOutputStream(draftFile)) {
+            out.write(v1Wire);
+        }
+
+        AtomicInteger syncMode = new AtomicInteger(1); // 0=SyncFailed, 1=IOException
+        AtomicInteger renameMode = new AtomicInteger(0); // 0=ok, 1=false, 2=RuntimeException
+        FileStore.DraftStore faulty = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) throws IOException {
+                if (syncMode.get() == 0) {
+                    throw new SyncFailedException("fsync unsupported");
+                }
+                if (syncMode.get() == 1) {
+                    throw new IOException("hard sync error");
+                }
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                if (renameMode.get() == 1) {
+                    return false;
+                }
+                if (renameMode.get() == 2) {
+                    throw new SecurityException("injected rename exception");
+                }
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        });
+
+        // 1. Hard IOException during sync preserves TXTMEDRAFT1.
+        try {
+            faulty.saveDraft(new FileStore.Draft(uri, "sr.txt", "b", 10L, 4L, 200L, "broken"));
+            fail("Expected sync IOException");
+        } catch (IOException expected) {
+            // Expected.
+        }
+        assertTrue(java.util.Arrays.equals(
+                v1Wire, java.nio.file.Files.readAllBytes(draftFile.toPath())));
+
+        // 2. Rename returning false or throwing RuntimeException preserves TXTMEDRAFT1 and removes .tmp.
+        syncMode.set(0);
+        renameMode.set(1);
+        try {
+            faulty.saveDraft(new FileStore.Draft(uri, "sr.txt", "b", 10L, 4L, 300L, "broken2"));
+            fail("Expected rename false IOException");
+        } catch (IOException expected) {
+            // Expected.
+        }
+        assertFalse(new File(dir, faulty.keyForUri(uri) + ".tmp").exists());
+        assertTrue(java.util.Arrays.equals(
+                v1Wire, java.nio.file.Files.readAllBytes(draftFile.toPath())));
+
+        renameMode.set(2);
+        try {
+            faulty.saveDraft(new FileStore.Draft(uri, "sr.txt", "b", 10L, 4L, 400L, "broken3"));
+            fail("Expected rename RuntimeException wrapped as IOException");
+        } catch (IOException expected) {
+            // Expected.
+        }
+        assertFalse(new File(dir, faulty.keyForUri(uri) + ".tmp").exists());
+        assertTrue(java.util.Arrays.equals(
+                v1Wire, java.nio.file.Files.readAllBytes(draftFile.toPath())));
+
+        // 3. SyncFailedException with working rename completes TXTMEDRAFT1 -> TXTMEDRAFT2 upgrade.
+        renameMode.set(0);
+        faulty.saveDraft(new FileStore.Draft(
+                uri, "sr.txt", FileStore.sha256Hex("base"), 10L, 4L, 500L, "v2 upgraded"));
+        FileStore.Draft upgraded = faulty.loadDraft(uri);
+        assertNotNull(upgraded);
+        assertTrue(upgraded.integrityVerified);
+        assertEquals("v2 upgraded", upgraded.text);
+    }
+
+    @Test
+    public void faultInjectionDeleteTmpFailureDoesNotDestroyExistingV1AndPrunesLater()
+            throws Exception {
+        File dir = temp.newFolder("fault_mig_delete_tmp");
+        String uri = "content://example/doc/delete_tmp_fail.txt";
+        byte[] v1Wire = buildRawV1Bytes(uri, "dtf.txt", "b", 1L, 1L, 100L, "keep v1");
+        File draftFile = new FileStore.DraftStore(dir).draftFile(uri);
+        try (FileOutputStream out = new FileOutputStream(draftFile)) {
+            out.write(v1Wire);
+        }
+
+        AtomicBoolean allowDelete = new AtomicBoolean(false);
+        FileStore.DraftStore store = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                return new FileOutputStream(tmp);
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return false;
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return allowDelete.get() && file.delete();
+            }
+        });
+
+        try {
+            store.saveDraft(new FileStore.Draft(uri, "dtf.txt", "b", 1L, 1L, 200L, "failed v2"));
+            fail("Expected rename failure");
+        } catch (IOException expected) {
+            // Expected.
+        }
+        File tmpFile = new File(dir, store.keyForUri(uri) + ".tmp");
+        assertTrue(tmpFile.isFile());
+        assertEquals("keep v1", store.loadDraft(uri).text);
+
+        // Once delete recovers, listDrafts prunes inactive .tmp while preserving TXTMEDRAFT1.
+        allowDelete.set(true);
+        List<FileStore.Draft> drafts = store.listDrafts();
+        assertEquals(1, drafts.size());
+        assertEquals("keep v1", drafts.get(0).text);
+        assertFalse(tmpFile.exists());
+    }
+
+    @Test
+    public void concurrentMigrationAndReadersAcrossDraftStoreInstancesPreserveAtomicityAndActiveTmp()
+            throws Exception {
+        File dir = temp.newFolder("concurrent_mig_readers");
+        String uri = "content://example/doc/concurrent_mig.txt";
+        FileStore.DraftStore seed = new FileStore.DraftStore(dir);
+        try (FileOutputStream out = new FileOutputStream(seed.draftFile(uri))) {
+            out.write(buildRawV1Bytes(
+                    uri, "cm.txt", FileStore.sha256Hex("base"), 10L, 4L, 100L, "legacy v1"));
+        }
+
+        CountDownLatch tmpOpen = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        FileStore.DraftStore writerStore = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                final FileOutputStream fos = new FileOutputStream(tmp);
+                tmpOpen.countDown();
+                try {
+                    assertTrue(releaseWrite.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return fos;
+            }
+
+            @Override
+            public void sync(OutputStream out) {
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                return file.delete();
+            }
+        });
+        FileStore.DraftStore readerStore = new FileStore.DraftStore(dir);
+
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> writeFuture = workers.submit(() -> {
+                try {
+                    writerStore.saveDraft(new FileStore.Draft(
+                            uri, "cm.txt", FileStore.sha256Hex("base"), 10L, 4L, 200L,
+                            "upgraded v2"));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertTrue(tmpOpen.await(5, TimeUnit.SECONDS));
+
+            // Concurrent listDrafts on a separate DraftStore instance must not prune active .tmp.
+            List<FileStore.Draft> midList = readerStore.listDrafts();
+            assertEquals(1, midList.size());
+            assertEquals("legacy v1", midList.get(0).text);
+            assertTrue(new File(dir, readerStore.keyForUri(uri) + ".tmp").isFile());
+
+            releaseWrite.countDown();
+            writeFuture.get(5, TimeUnit.SECONDS);
+
+            FileStore.Draft after = readerStore.loadDraft(uri);
+            assertNotNull(after);
+            assertTrue(after.integrityVerified);
+            assertEquals("upgraded v2", after.text);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void coordinatorStaleV1RestoreSaveCannotOverwriteNewerV2DraftOrSyncCleanup()
+            throws Exception {
+        File dir = temp.newFolder("coord_v1_v2_race");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/coord_mig.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+            out.write(buildRawV1Bytes(
+                    uri, "coord_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 100L,
+                    "restored v1"));
+        }
+
+        List<Runnable> queue = new ArrayList<>();
+        EditorActivity.DraftCoordinator coordinator =
+                new EditorActivity.DraftCoordinator(store, queue::add);
+
+        // Stale async edit after restoring TXTMEDRAFT1, superseded by newer edit, then sync-saved.
+        coordinator.saveAsync(new FileStore.Draft(
+                uri, "coord_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 200L, "stale v2 edit"));
+        coordinator.saveAsync(new FileStore.Draft(
+                uri, "coord_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 300L, "newest v2 edit"));
+        for (int i = queue.size() - 1; i >= 0; i--) {
+            queue.get(i).run();
+        }
+        FileStore.Draft afterQueue = store.loadDraft(uri);
+        assertNotNull(afterQueue);
+        assertTrue(afterQueue.integrityVerified);
+        assertEquals("newest v2 edit", afterQueue.text);
+
+        // Queue another async write, then complete sync save first: stale write must NOT resurrect.
+        queue.clear();
+        coordinator.saveAsync(new FileStore.Draft(
+                uri, "coord_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 400L, "resurrecting"));
+        coordinator.onSyncSaveSuccess(uri, "newest v2 edit");
+        for (Runnable r : queue) {
+            r.run();
+        }
+        assertNull(store.loadDraft(uri));
+
+        // Failure save persists TXTMEDRAFT2 cleanly even when a prior stale async task runs later.
+        queue.clear();
+        coordinator.saveAsync(new FileStore.Draft(
+                uri, "coord_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 500L, "stale older"));
+        coordinator.onSyncSaveFailure(new FileStore.Draft(
+                uri, "coord_mig.txt", FileStore.sha256Hex("base"), 10L, 4L, 600L, "failure v2"));
+        for (Runnable r : queue) {
+            r.run();
+        }
+        FileStore.Draft failedSaved = store.loadDraft(uri);
+        assertNotNull(failedSaved);
+        assertTrue(failedSaved.integrityVerified);
+        assertEquals("failure v2", failedSaved.text);
+    }
+
+    @Test
+    public void concurrentMultiThreadMixedV1MigrationAndV2UpdatesNeverCorruptDrafts()
+            throws Exception {
+        File dir = temp.newFolder("stress_v1_v2_mixed");
+        FileStore.DraftStore seed = new FileStore.DraftStore(dir);
+        int workerCount = 6;
+        String[] uris = new String[workerCount];
+        for (int i = 0; i < workerCount; i++) {
+            uris[i] = "content://example/doc/stress_" + i + ".txt";
+            if (i % 2 == 0) {
+                try (FileOutputStream out = new FileOutputStream(seed.draftFile(uris[i]))) {
+                    out.write(buildRawV1Bytes(
+                            uris[i], "s" + i + ".txt", "b", 1L, 1L, 10L, "v1-" + i));
+                }
+            }
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(workerCount);
+        CyclicBarrier barrier = new CyclicBarrier(workerCount);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int t = 0; t < workerCount; t++) {
+                final int idx = t;
+                futures.add(pool.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    FileStore.DraftStore localStore = new FileStore.DraftStore(dir);
+                    for (int step = 0; step < 12; step++) {
+                        String text = "worker-" + idx + "-step-" + step + "-عربي";
+                        localStore.saveDraft(new FileStore.Draft(
+                                uris[idx], "s" + idx + ".txt", "b", 1L, 1L, 100L + step, text));
+                        FileStore.Draft loaded = localStore.loadDraft(uris[idx]);
+                        assertNotNull(loaded);
+                        assertTrue(loaded.integrityVerified);
+                        assertEquals(text, loaded.text);
+                        if (step % 3 == 0) {
+                            List<FileStore.Draft> listed = localStore.listDrafts();
+                            assertFalse(listed.isEmpty());
+                        }
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> f : futures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
+            List<FileStore.Draft> finalDrafts = seed.listDrafts();
+            assertEquals(workerCount, finalDrafts.size());
+            for (FileStore.Draft d : finalDrafts) {
+                assertTrue(d.integrityVerified);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void v2MagicDowngradedToV1WithIntactOrCorruptedBodyIsRejectedAndPreserved()
+            throws Exception {
+        File dir = temp.newFolder("v2_magic_downgrade_bypass");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String baseText = "clean original saf text";
+        String baseSha = FileStore.sha256Hex(baseText);
+
+        String intactUri = "content://example/doc/downgrade_intact.txt";
+        String flippedUri = "content://example/doc/downgrade_flip.txt";
+        String truncUri = "content://example/doc/downgrade_trunc.txt";
+        String appendUri = "content://example/doc/downgrade_append.txt";
+        String shiftedUri = "content://example/doc/downgrade_shift.txt";
+
+        byte[] intactV2 = buildRawV2Bytes(
+                intactUri, "intact.txt", baseSha, 10L, baseText.length(), 100L,
+                "user edited text A".getBytes(StandardCharsets.UTF_8));
+        byte[] intactDowngraded = new String(intactV2, StandardCharsets.UTF_8)
+                .replaceFirst("^TXTMEDRAFT2\n", "TXTMEDRAFT1\n")
+                .getBytes(StandardCharsets.UTF_8);
+
+        byte[] flippedDowngraded = new String(intactV2, StandardCharsets.UTF_8)
+                .replace(toHexUtf8(intactUri), toHexUtf8(flippedUri))
+                .replaceFirst("^TXTMEDRAFT2\n", "TXTMEDRAFT1\n")
+                .replace("user edited text A", "user edited text B")
+                .getBytes(StandardCharsets.UTF_8);
+
+        byte[] truncBase = buildRawV2Bytes(
+                truncUri, "trunc.txt", baseSha, 10L, baseText.length(), 200L,
+                "line1\nline2".getBytes(StandardCharsets.UTF_8));
+        String truncWireStr = new String(truncBase, StandardCharsets.UTF_8)
+                .replaceFirst("^TXTMEDRAFT2\n", "TXTMEDRAFT1\n");
+        byte[] truncDowngraded = truncWireStr
+                .substring(0, truncWireStr.length() - "\nline2".length())
+                .getBytes(StandardCharsets.UTF_8);
+
+        byte[] appendDowngraded = (new String(buildRawV2Bytes(
+                appendUri, "append.txt", baseSha, 10L, baseText.length(), 300L,
+                "hello".getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8)
+                .replaceFirst("^TXTMEDRAFT2\n", "TXTMEDRAFT1\n") + " extra")
+                .getBytes(StandardCharsets.UTF_8);
+
+        byte[] shiftedDowngraded = new String(buildRawV2Bytes(
+                shiftedUri, "shift.txt", baseSha, 10L, baseText.length(), 400L,
+                "first\n---\nsecond".getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8)
+                .replaceFirst("^TXTMEDRAFT2\n", "TXTMEDRAFT1\n")
+                .replace("\n---\nfirst", "\n---x\nfirst")
+                .getBytes(StandardCharsets.UTF_8);
+
+        String[] uris = {intactUri, flippedUri, truncUri, appendUri, shiftedUri};
+        byte[][] payloads = {
+                intactDowngraded, flippedDowngraded, truncDowngraded,
+                appendDowngraded, shiftedDowngraded
+        };
+        for (int i = 0; i < uris.length; i++) {
+            File f = store.draftFile(uris[i]);
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(payloads[i]);
+            }
+            FileStore.Draft loaded = store.loadDraft(uris[i]);
+            assertNull("Downgraded TXTMEDRAFT2->V1 must fail closed at index " + i, loaded);
+            assertEquals(
+                    FileStore.RecoveryAction.NONE,
+                    FileStore.DraftStore.evaluateRecovery(loaded, baseText, 10L, true).action);
+            assertFalse(store.deleteDraftIfTextMatches(uris[i], "user edited text B"));
+            assertFalse(store.deleteDraftIfTextMatches(uris[i], "user edited text A"));
+            assertFalse(store.deleteDraftIfTextMatches(uris[i], ""));
+            assertTrue(java.util.Arrays.equals(
+                    payloads[i], java.nio.file.Files.readAllBytes(f.toPath())));
+        }
+        assertTrue(store.listDrafts().isEmpty());
+    }
+
+    @Test
+    public void v1HeaderWithAnyV2IntegrityKeysIsRejectedWhileGenuineLegacyV1AndUnknownKeysRemainReadable()
+            throws Exception {
+        File dir = temp.newFolder("v1_reserved_v2_keys");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String body = "legacy body";
+        String bodySha = FileStore.sha256Hex(body);
+        String baseSha = FileStore.sha256Hex("base");
+
+        // Reject bodyBytes alone, bodySha256 alone, both, reordered before uri, or malformed values under V1.
+        String[] badV1Headers = {
+                "TXTMEDRAFT1\nuri=" + toHexUtf8("content://example/doc/v1_bb_only.txt")
+                        + "\nbodyBytes=" + body.length() + "\n---\n" + body,
+                "TXTMEDRAFT1\nuri=" + toHexUtf8("content://example/doc/v1_sha_only.txt")
+                        + "\nbodySha256=" + bodySha + "\n---\n" + body,
+                "TXTMEDRAFT1\nbodySha256=" + bodySha + "\nuri="
+                        + toHexUtf8("content://example/doc/v1_sha_before_uri.txt")
+                        + "\n---\n" + body,
+                "TXTMEDRAFT1\nuri=" + toHexUtf8("content://example/doc/v1_bad_bb.txt")
+                        + "\nbodyBytes=not_a_number\n---\n" + body,
+                "TXTMEDRAFT1\nuri=" + toHexUtf8("content://example/doc/v1_both.txt")
+                        + "\nbodyBytes=" + body.length() + "\nbodySha256=" + bodySha
+                        + "\n---\n" + body
+        };
+        String[] badUris = {
+                "content://example/doc/v1_bb_only.txt",
+                "content://example/doc/v1_sha_only.txt",
+                "content://example/doc/v1_sha_before_uri.txt",
+                "content://example/doc/v1_bad_bb.txt",
+                "content://example/doc/v1_both.txt"
+        };
+        for (int i = 0; i < badUris.length; i++) {
+            File f = store.draftFile(badUris[i]);
+            byte[] wire = badV1Headers[i].getBytes(StandardCharsets.UTF_8);
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(wire);
+            }
+            assertNull("Expected rejection for reserved V2 key in V1 at " + i,
+                    store.loadDraft(badUris[i]));
+            assertTrue(java.util.Arrays.equals(
+                    wire, java.nio.file.Files.readAllBytes(f.toPath())));
+        }
+
+        // Genuine legacy TXTMEDRAFT1 with unknown future optional key and reordered headers still loads.
+        String legacyUri = "content://example/doc/v1_genuine_optional.txt";
+        String legacyWire = "TXTMEDRAFT1\n"
+                + "futureOptionalField=some_value\n"
+                + "savedAt=500\n"
+                + "baseSha256=" + baseSha + "\n"
+                + "uri=" + toHexUtf8(legacyUri) + "\n"
+                + "name=" + toHexUtf8("legacy.txt") + "\n"
+                + "---\n"
+                + body;
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(legacyUri))) {
+            out.write(legacyWire.getBytes(StandardCharsets.UTF_8));
+        }
+        FileStore.Draft loaded = store.loadDraft(legacyUri);
+        assertNotNull(loaded);
+        assertFalse(loaded.integrityVerified);
+        assertEquals(body, loaded.text);
+        assertEquals(
+                FileStore.RecoveryAction.RESTORE_CLEAN,
+                FileStore.DraftStore.evaluateRecovery(loaded, "base", 10L, true).action);
+        assertEquals(1, store.listDrafts().size());
+    }
+
+    @Test
+    public void unknownAndPartiallyCorruptedMagicVersionsFailClosedAndStayUntouched()
+            throws Exception {
+        File dir = temp.newFolder("unknown_partial_magic");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        byte[] body = "hello".getBytes(StandardCharsets.UTF_8);
+        String goodSha = sha256HexBytes(body);
+        String[] badMagics = {
+                "TXTMEDRAFT3",
+                "TXTMEDRAFT_ENV1",
+                "TXTMEDRAFT",
+                "TXTMEDRAFT2x",
+                "TXTMEDRAF",
+                "txtmedraft2",
+                "TXTMEDRAFT2\r"
+        };
+        for (int i = 0; i < badMagics.length; i++) {
+            String uri = "content://example/doc/bad_magic_" + i + ".txt";
+            byte[] raw = (badMagics[i] + "\n"
+                    + "uri=" + toHexUtf8(uri) + "\n"
+                    + "bodyBytes=" + body.length + "\n"
+                    + "bodySha256=" + goodSha + "\n"
+                    + "---\n"
+                    + "hello").getBytes(StandardCharsets.UTF_8);
+            File f = store.draftFile(uri);
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(raw);
+            }
+            FileStore.Draft loaded = store.loadDraft(uri);
+            assertNull("Expected magic rejection for " + badMagics[i], loaded);
+            assertEquals(
+                    FileStore.RecoveryAction.NONE,
+                    FileStore.DraftStore.evaluateRecovery(loaded, "other", 10L, true).action);
+            assertFalse(store.deleteDraftIfTextMatches(uri, "hello"));
+            assertTrue(java.util.Arrays.equals(
+                    raw, java.nio.file.Files.readAllBytes(f.toPath())));
+        }
+        assertTrue(store.listDrafts().isEmpty());
+    }
+
+    @Test
+    public void integrityVerifiedFlagAndDeletionGatesStayConsistentAcrossLifecycle()
+            throws Exception {
+        File dir = temp.newFolder("integrity_flag_lifecycle");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String v1Uri = "content://example/doc/flag_v1.txt";
+        String base = "base";
+        String baseSha = FileStore.sha256Hex(base);
+
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(v1Uri))) {
+            out.write(buildRawV1Bytes(v1Uri, "v1.txt", baseSha, 10L, 4L, 100L, "v1 body"));
+        }
+        FileStore.Draft loadedV1 = store.loadDraft(v1Uri);
+        assertNotNull(loadedV1);
+        assertFalse(loadedV1.integrityVerified);
+        assertFalse(store.listDrafts().get(0).integrityVerified);
+        assertFalse(FileStore.DraftStore.evaluateRecovery(loadedV1, base, 10L, true)
+                .draft.integrityVerified);
+
+        // Re-save upgrades to TXTMEDRAFT2 with integrityVerified == true across all entrypoints.
+        store.saveDraft(new FileStore.Draft(
+                v1Uri, loadedV1.displayName, loadedV1.baseSha256,
+                loadedV1.baseModified, loadedV1.baseSize, 200L, "v2 upgraded"));
+        FileStore.Draft loadedV2 = store.loadDraft(v1Uri);
+        assertNotNull(loadedV2);
+        assertTrue(loadedV2.integrityVerified);
+        assertTrue(store.listDrafts().get(0).integrityVerified);
+        assertTrue(FileStore.DraftStore.evaluateRecovery(loadedV2, base, 10L, true)
+                .draft.integrityVerified);
+
+        // Matching deletion removes V2 cleanly; mismatched keeps it.
+        assertFalse(store.deleteDraftIfTextMatches(v1Uri, "v1 body"));
+        assertNotNull(store.loadDraft(v1Uri));
+        assertTrue(store.deleteDraftIfTextMatches(v1Uri, "v2 upgraded"));
+        assertNull(store.loadDraft(v1Uri));
+
+        // Legacy TXTMEDRAFT1 also deletes cleanly only when text matches exactly.
+        String v1CleanUri = "content://example/doc/flag_v1_clean.txt";
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(v1CleanUri))) {
+            out.write(buildRawV1Bytes(v1CleanUri, "v1c.txt", baseSha, 10L, 4L, 100L, "exact v1"));
+        }
+        assertFalse(store.deleteDraftIfTextMatches(v1CleanUri, "wrong"));
+        assertTrue(store.deleteDraftIfTextMatches(v1CleanUri, "exact v1"));
+        assertNull(store.loadDraft(v1CleanUri));
+    }
+
+    @Test
+    public void latchGatedCoordinatorCannotOverwriteOrDowngradeNewerV2WithStaleWrite()
+            throws Exception {
+        File dir = temp.newFolder("coord_latch_no_downgrade");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+        String uri = "content://example/doc/coord_latch_v2.txt";
+        String baseSha = FileStore.sha256Hex("base");
+        try (FileOutputStream out = new FileOutputStream(store.draftFile(uri))) {
+            out.write(buildRawV1Bytes(uri, "c.txt", baseSha, 10L, 4L, 100L, "v1 initial"));
+        }
+
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        CountDownLatch staleEntered = new CountDownLatch(1);
+        CountDownLatch releaseStale = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            Executor gatedExec = command -> {
+                if (futures.isEmpty()) {
+                    futures.add(workers.submit(() -> {
+                        staleEntered.countDown();
+                        try {
+                            assertTrue(releaseStale.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            fail("Interrupted");
+                        }
+                        command.run();
+                    }));
+                } else {
+                    futures.add(workers.submit(command));
+                }
+            };
+            EditorActivity.DraftCoordinator coordinator =
+                    new EditorActivity.DraftCoordinator(store, gatedExec);
+
+            // Stale write queued from restored V1 text; Thread 2 immediately supersedes with newer V2.
+            coordinator.saveAsync(new FileStore.Draft(
+                    uri, "c.txt", baseSha, 10L, 4L, 200L, "stale edit from v1"));
+            assertTrue(staleEntered.await(5, TimeUnit.SECONDS));
+
+            coordinator.saveAsync(new FileStore.Draft(
+                    uri, "c.txt", baseSha, 10L, 4L, 300L, "newer v2 text"));
+            releaseStale.countDown();
+            for (Future<?> f : futures) {
+                f.get(5, TimeUnit.SECONDS);
+            }
+
+            FileStore.Draft latest = store.loadDraft(uri);
+            assertNotNull(latest);
+            assertTrue(latest.integrityVerified);
+            assertEquals("newer v2 text", latest.text);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void faultInjectedMigrationAndTempCleanupFailuresPreservePreviousDraft()
+            throws Exception {
+        File dir = temp.newFolder("fault_mig_and_tmp_delete");
+        String uri = "content://example/doc/fault_mig_p35.txt";
+        String baseSha = FileStore.sha256Hex("base");
+        byte[] v1Wire = buildRawV1Bytes(
+                uri, "p35.txt", baseSha, 10L, 4L, 100L, "precious legacy v1");
+        File draftFile = new FileStore.DraftStore(dir).draftFile(uri);
+        try (FileOutputStream out = new FileOutputStream(draftFile)) {
+            out.write(v1Wire);
+        }
+
+        AtomicInteger faultMode = new AtomicInteger(0);
+        // 0=openTemp, 1=write, 2=flush, 3=sync IOException, 4=rename false + tmp delete false, 5=rename false + tmp delete throws
+        FileStore.DraftStore faulty = new FileStore.DraftStore(dir, new FileStore.DraftStore.Ops() {
+            @Override
+            public OutputStream openTemp(File tmp) throws IOException {
+                if (faultMode.get() == 0) {
+                    throw new IOException("openTemp fail");
+                }
+                final FileOutputStream fos = new FileOutputStream(tmp);
+                return new OutputStream() {
+                    @Override
+                    public void write(int b) throws IOException {
+                        fos.write(b);
+                    }
+
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        if (faultMode.get() == 1) {
+                            throw new IOException("write fail");
+                        }
+                        fos.write(b, off, len);
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        if (faultMode.get() == 2) {
+                            throw new IOException("flush fail");
+                        }
+                        fos.flush();
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        fos.close();
+                    }
+                };
+            }
+
+            @Override
+            public void sync(OutputStream out) throws IOException {
+                if (faultMode.get() == 3) {
+                    throw new IOException("sync fail");
+                }
+            }
+
+            @Override
+            public boolean rename(File from, File to) {
+                return faultMode.get() < 4 && from.renameTo(to);
+            }
+
+            @Override
+            public boolean delete(File file) {
+                if (faultMode.get() == 4) {
+                    return false;
+                }
+                if (faultMode.get() == 5) {
+                    throw new IllegalStateException("delete threw");
+                }
+                return file.delete();
+            }
+        });
+
+        for (int mode = 0; mode <= 5; mode++) {
+            faultMode.set(mode);
+            try {
+                faulty.saveDraft(new FileStore.Draft(
+                        uri, "p35.txt", baseSha, 10L, 4L, 200L + mode, "attempted v2 " + mode));
+                fail("Expected failure in mode " + mode);
+            } catch (IOException | IllegalStateException expected) {
+                // Modes 0..4 wrap as IOException; ops.delete throwing RuntimeException in mode 5 escapes after activeTmps cleanup.
+            }
+            assertTrue(java.util.Arrays.equals(
+                    v1Wire, java.nio.file.Files.readAllBytes(draftFile.toPath())));
+            FileStore.Draft stillV1 = faulty.loadDraft(uri);
+            assertNotNull(stillV1);
+            assertFalse(stillV1.integrityVerified);
+            assertEquals("precious legacy v1", stillV1.text);
+        }
+
+        // After delete failure, inactive .tmp stays temporarily, then healthy store cleans .tmp and migrates to V2.
+        File tmpFile = new File(dir, faulty.keyForUri(uri) + ".tmp");
+        assertTrue(tmpFile.isFile());
+        FileStore.DraftStore healthy = new FileStore.DraftStore(dir);
+        List<FileStore.Draft> listed = healthy.listDrafts();
+        assertEquals(1, listed.size());
+        assertEquals("precious legacy v1", listed.get(0).text);
+        assertFalse(tmpFile.exists());
+
+        healthy.saveDraft(new FileStore.Draft(
+                uri, "p35.txt", baseSha, 10L, 4L, 500L, "upgraded cleanly"));
+        FileStore.Draft migrated = healthy.loadDraft(uri);
+        assertNotNull(migrated);
+        assertTrue(migrated.integrityVerified);
+        assertEquals("upgraded cleanly", migrated.text);
+    }
+
+    @Test
+    public void mixedV1V2DowngradedCorruptV2AndUnknownV3CoexistSafelyAcrossIdempotentEvaluations()
+            throws Exception {
+        File dir = temp.newFolder("mixed_coexist_idempotent");
+        FileStore.DraftStore store = new FileStore.DraftStore(dir);
+
+        String v1Uri = "content://example/doc/mix35_v1.txt";
+        String v2Uri = "content://example/doc/mix35_v2.txt";
+        String downUri = "content://example/doc/mix35_downgraded.txt";
+        String corruptV2Uri = "content://example/doc/mix35_corrupt_v2.txt";
+        String v3Uri = "content://example/doc/mix35_v3.txt";
+
+        byte[] v1Wire = buildRawV1Bytes(
+                v1Uri, "v1.txt", FileStore.sha256Hex("base1"), 10L, 5L, 100L, "legacy body");
+        File v1File = store.draftFile(v1Uri);
+        try (FileOutputStream out = new FileOutputStream(v1File)) {
+            out.write(v1Wire);
+        }
+
+        store.saveDraft(new FileStore.Draft(
+                v2Uri, "v2.txt", FileStore.sha256Hex("base2"), 20L, 5L, 300L, "verified v2 body"));
+
+        byte[] downWire = new String(buildRawV2Bytes(
+                downUri, "down.txt", FileStore.sha256Hex("base3"), 30L, 5L, 400L,
+                "secret v2".getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8)
+                .replaceFirst("^TXTMEDRAFT2\n", "TXTMEDRAFT1\n")
+                .replace("secret v2", "secret vX")
+                .getBytes(StandardCharsets.UTF_8);
+        File downFile = store.draftFile(downUri);
+        try (FileOutputStream out = new FileOutputStream(downFile)) {
+            out.write(downWire);
+        }
+
+        byte[] corruptV2Wire = buildRawV2Bytes(
+                corruptV2Uri, "corrupt.txt", FileStore.sha256Hex("base4"), 40L, 5L, 500L,
+                "good v2".getBytes(StandardCharsets.UTF_8));
+        corruptV2Wire[corruptV2Wire.length - 1] = (byte) '!';
+        File corruptV2File = store.draftFile(corruptV2Uri);
+        try (FileOutputStream out = new FileOutputStream(corruptV2File)) {
+            out.write(corruptV2Wire);
+        }
+
+        byte[] v3Wire = ("TXTMEDRAFT3\nuri=" + toHexUtf8(v3Uri) + "\nsavedAt=600\n---\nfuture")
+                .getBytes(StandardCharsets.UTF_8);
+        File v3File = store.draftFile(v3Uri);
+        try (FileOutputStream out = new FileOutputStream(v3File)) {
+            out.write(v3Wire);
+        }
+
+        for (int round = 0; round < 3; round++) {
+            List<FileStore.Draft> listed = store.listDrafts();
+            assertEquals(2, listed.size());
+            assertEquals(v2Uri, listed.get(0).uri);
+            assertTrue(listed.get(0).integrityVerified);
+            assertEquals(v1Uri, listed.get(1).uri);
+            assertFalse(listed.get(1).integrityVerified);
+
+            assertEquals(FileStore.RecoveryAction.RESTORE_CLEAN,
+                    FileStore.DraftStore.evaluateRecovery(
+                            store.loadDraft(v1Uri), "base1", 10L, true).action);
+            assertEquals(FileStore.RecoveryAction.RESTORE_CLEAN,
+                    FileStore.DraftStore.evaluateRecovery(
+                            store.loadDraft(v2Uri), "base2", 20L, true).action);
+            assertEquals(FileStore.RecoveryAction.NONE,
+                    FileStore.DraftStore.evaluateRecovery(
+                            store.loadDraft(downUri), "base3", 30L, true).action);
+            assertEquals(FileStore.RecoveryAction.NONE,
+                    FileStore.DraftStore.evaluateRecovery(
+                            store.loadDraft(corruptV2Uri), "base4", 40L, true).action);
+            assertEquals(FileStore.RecoveryAction.NONE,
+                    FileStore.DraftStore.evaluateRecovery(
+                            store.loadDraft(v3Uri), "base5", 50L, true).action);
+        }
+
+        // Read-only evaluations preserve legacy V1 and all rejected files unchanged on disk.
+        assertTrue(java.util.Arrays.equals(v1Wire, java.nio.file.Files.readAllBytes(v1File.toPath())));
+        assertTrue(java.util.Arrays.equals(downWire, java.nio.file.Files.readAllBytes(downFile.toPath())));
+        assertTrue(java.util.Arrays.equals(corruptV2Wire, java.nio.file.Files.readAllBytes(corruptV2File.toPath())));
+        assertTrue(java.util.Arrays.equals(v3Wire, java.nio.file.Files.readAllBytes(v3File.toPath())));
+
+        // Repeating V1->V2 migration idempotently yields valid TXTMEDRAFT2.
+        for (int step = 0; step < 2; step++) {
+            store.saveDraft(new FileStore.Draft(
+                    v1Uri, "v1.txt", FileStore.sha256Hex("base1"), 10L, 5L, 700L + step,
+                    "migrated body " + step));
+            FileStore.Draft d = store.loadDraft(v1Uri);
+            assertNotNull(d);
+            assertTrue(d.integrityVerified);
+            assertEquals("migrated body " + step, d.text);
+        }
+    }
 }
+
+
